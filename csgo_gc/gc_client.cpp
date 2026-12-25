@@ -21,51 +21,84 @@ constexpr int k_EMsgGCRequestInventoryRefresh = 1050;
 
 // Stage 1 tournament experiment. Active only if csgo_gc/tournament.txt exists.
 // The file holds "key value" lines, so ids can be changed without rebuilding.
+struct TestTeam
+{
+    int id;
+    std::string tag, flag, name;
+};
+
 struct TestTournament
 {
     bool enabled{};
-    int eventId{ 14 };
+    int eventId{ 13 };
+    std::string eventTag{ "bos2018" };
+    std::string eventName{ "2018 ELEAGUE Boston" };
     int stageId{ 1 };
-    int myTeam{ 1 };
-    int enemyTeam{ 2 };
+    std::string stageName{ "Preliminary Stage" };
+    TestTeam mine{ 31, "vp", "PL", "Virtus.Pro" };
+    TestTeam enemy{ 6, "fntc", "SE", "Fnatic" };
     int mapA{ 1 };
     int mapB{ 2 };
 };
 
+// each line is "key value", the value may contain spaces
 static TestTournament LoadTestTournament()
 {
     TestTournament t;
     std::ifstream file{ "csgo_gc/tournament.txt" };
     t.enabled = file.is_open();
 
-    std::string key;
-    int value;
-    while (file >> key >> value)
+    std::string line;
+    while (std::getline(file, line))
     {
-        if (key == "event_id") t.eventId = value;
-        else if (key == "stage_id") t.stageId = value;
-        else if (key == "my_team") t.myTeam = value;
-        else if (key == "enemy_team") t.enemyTeam = value;
-        else if (key == "map_a") t.mapA = value;
-        else if (key == "map_b") t.mapB = value;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        size_t space = line.find(' ');
+        if (space == std::string::npos) continue;
+
+        std::string key = line.substr(0, space);
+        std::string value = line.substr(space + 1);
+        int number = atoi(value.c_str());
+
+        if (key == "event_id") t.eventId = number;
+        else if (key == "event_tag") t.eventTag = value;
+        else if (key == "event_name") t.eventName = value;
+        else if (key == "stage_id") t.stageId = number;
+        else if (key == "stage_name") t.stageName = value;
+        else if (key == "my_team_id") t.mine.id = number;
+        else if (key == "my_team_tag") t.mine.tag = value;
+        else if (key == "my_team_flag") t.mine.flag = value;
+        else if (key == "my_team_name") t.mine.name = value;
+        else if (key == "enemy_team_id") t.enemy.id = number;
+        else if (key == "enemy_team_tag") t.enemy.tag = value;
+        else if (key == "enemy_team_flag") t.enemy.flag = value;
+        else if (key == "enemy_team_name") t.enemy.name = value;
+        else if (key == "map_a") t.mapA = number;
+        else if (key == "map_b") t.mapB = number;
     }
 
     return t;
 }
 
+// the client matches the lobby selection by these names, ids alone aren't enough
 static void FillEvent(TournamentEvent &event, const TestTournament &t)
 {
     event.set_event_id(t.eventId);
-    event.set_event_stage_id(t.stageId);
+    event.set_event_tag(t.eventTag);
+    event.set_event_name(t.eventName);
     event.set_event_public(1);
+    event.set_event_stage_id(t.stageId);
+    event.set_event_stage_name(t.stageName);
 }
 
-static void FillTeam(TournamentTeam &team, int teamId, uint32_t accountId)
+static void FillTeam(TournamentTeam &team, const TestTeam &source, uint32_t accountId)
 {
-    team.set_team_id(teamId);
+    team.set_team_id(source.id);
+    team.set_team_tag(source.tag);
+    team.set_team_flag(source.flag);
+    team.set_team_name(source.name);
     TournamentPlayer *player = team.add_players();
     player->set_account_id(accountId);
-    player->set_player_nick("test");
+    player->set_player_nick("player");
 }
 
 ClientGC::ClientGC(uint64_t steamId)
@@ -153,19 +186,19 @@ void ClientGC::HandleMessage(uint32_t type, const void *data, uint32_t size)
             reservation->set_game_type(start.game_type());
             reservation->set_match_id(1);
             FillEvent(*reservation->mutable_tournament_event(), test);
-            FillTeam(*reservation->add_tournament_teams(), test.myTeam, AccountId());
-            FillTeam(*reservation->add_tournament_teams(), test.enemyTeam, 1);
+            FillTeam(*reservation->add_tournament_teams(), test.mine, AccountId());
+            FillTeam(*reservation->add_tournament_teams(), test.enemy, 1);
 
             CDataGCCStrike15_v2_TournamentMatchDraft *draft = reservation->mutable_pre_match_data()->mutable_draft();
             draft->set_event_id(test.eventId);
             draft->set_event_stage_id(test.stageId);
-            draft->set_team_id_0(test.myTeam);
-            draft->set_team_id_1(test.enemyTeam);
+            draft->set_team_id_0(test.mine.id);
+            draft->set_team_id_1(test.enemy.id);
             draft->set_maps_count(1);
             draft->set_maps_current(0);
-            draft->set_team_id_start(test.myTeam);
-            draft->set_team_id_veto1(test.myTeam);
-            draft->set_team_id_pickn(test.myTeam);
+            draft->set_team_id_start(test.mine.id);
+            draft->set_team_id_veto1(test.mine.id);
+            draft->set_team_id_pickn(test.mine.id);
             for (int mapId : { test.mapA, test.mapB })
             {
                 auto *entry = draft->add_drafts();
@@ -542,9 +575,9 @@ void ClientGC::BuildMatchmakingHello(CMsgGCCStrike15_v2_MatchmakingGC2ClientHell
         message.mutable_global_stats()->set_active_tournament_eventid(test.eventId);
         FillEvent(*message.mutable_my_current_event(), test);
         FillEvent(*message.add_my_current_event_stages(), test);
-        FillTeam(*message.mutable_my_current_team(), test.myTeam, AccountId());
-        FillTeam(*message.add_my_current_event_teams(), test.myTeam, AccountId());
-        FillTeam(*message.add_my_current_event_teams(), test.enemyTeam, 1);
+        FillTeam(*message.mutable_my_current_team(), test.mine, AccountId());
+        FillTeam(*message.add_my_current_event_teams(), test.mine, AccountId());
+        FillTeam(*message.add_my_current_event_teams(), test.enemy, 1);
     }
 }
 
