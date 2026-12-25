@@ -14,8 +14,59 @@
 #include "gcsdk_gcmessages.pb.h"
 #include "gcsystemmsgs.pb.h"
 
+#include <fstream>
+
 // FIXME: add to protos?
 constexpr int k_EMsgGCRequestInventoryRefresh = 1050;
+
+// Stage 1 tournament experiment. Active only if csgo_gc/tournament.txt exists.
+// The file holds "key value" lines, so ids can be changed without rebuilding.
+struct TestTournament
+{
+    bool enabled{};
+    int eventId{ 14 };
+    int stageId{ 1 };
+    int myTeam{ 1 };
+    int enemyTeam{ 2 };
+    int mapA{ 1 };
+    int mapB{ 2 };
+};
+
+static TestTournament LoadTestTournament()
+{
+    TestTournament t;
+    std::ifstream file{ "csgo_gc/tournament.txt" };
+    t.enabled = file.is_open();
+
+    std::string key;
+    int value;
+    while (file >> key >> value)
+    {
+        if (key == "event_id") t.eventId = value;
+        else if (key == "stage_id") t.stageId = value;
+        else if (key == "my_team") t.myTeam = value;
+        else if (key == "enemy_team") t.enemyTeam = value;
+        else if (key == "map_a") t.mapA = value;
+        else if (key == "map_b") t.mapB = value;
+    }
+
+    return t;
+}
+
+static void FillEvent(TournamentEvent &event, const TestTournament &t)
+{
+    event.set_event_id(t.eventId);
+    event.set_event_stage_id(t.stageId);
+    event.set_event_public(1);
+}
+
+static void FillTeam(TournamentTeam &team, int teamId, uint32_t accountId)
+{
+    team.set_team_id(teamId);
+    TournamentPlayer *player = team.add_players();
+    player->set_account_id(accountId);
+    player->set_player_nick("test");
+}
 
 ClientGC::ClientGC(uint64_t steamId)
     : m_steamId{ steamId }
@@ -76,6 +127,77 @@ void ClientGC::HandleMessage(uint32_t type, const void *data, uint32_t size)
 
     if (messageRead.IsProtobuf())
     {
+        const TestTournament test = LoadTestTournament();
+        if (test.enabled && messageRead.TypeUnmasked() == k_EMsgGCCStrike15_v2_MatchmakingStart)
+        {
+            CMsgGCCStrike15_v2_MatchmakingStart start;
+            if (!messageRead.ReadProtobuf(start))
+            {
+                Platform::Print("TEST: could not parse MatchmakingStart\n");
+                return;
+            }
+
+            const TournamentMatchSetup &setup = start.tournament_match();
+            Platform::Print("TEST: start game_type={} tournament_match={} event={} stage={} ct={} t={}\n",
+                start.game_type(), start.has_tournament_match(), setup.event_id(),
+                setup.event_stage_id(), setup.team_id_ct(), setup.team_id_t());
+
+            CMsgGCCStrike15_v2_MatchmakingGC2ClientUpdate update;
+            update.set_matchmaking(1);
+            SendMessageToGame(false, k_EMsgGCCStrike15_v2_MatchmakingGC2ClientUpdate, update);
+
+            // half finished draft, no server address on purpose
+            CMsgGCCStrike15_v2_MatchmakingGC2ClientReserve reserve;
+            auto *reservation = reserve.mutable_reservation();
+            reservation->add_account_ids(AccountId());
+            reservation->set_game_type(start.game_type());
+            reservation->set_match_id(1);
+            FillEvent(*reservation->mutable_tournament_event(), test);
+            FillTeam(*reservation->add_tournament_teams(), test.myTeam, AccountId());
+            FillTeam(*reservation->add_tournament_teams(), test.enemyTeam, 1);
+
+            CDataGCCStrike15_v2_TournamentMatchDraft *draft = reservation->mutable_pre_match_data()->mutable_draft();
+            draft->set_event_id(test.eventId);
+            draft->set_event_stage_id(test.stageId);
+            draft->set_team_id_0(test.myTeam);
+            draft->set_team_id_1(test.enemyTeam);
+            draft->set_maps_count(1);
+            draft->set_maps_current(0);
+            draft->set_team_id_start(test.myTeam);
+            draft->set_team_id_veto1(test.myTeam);
+            draft->set_team_id_pickn(test.myTeam);
+            for (int mapId : { test.mapA, test.mapB })
+            {
+                auto *entry = draft->add_drafts();
+                entry->set_mapid(mapId);
+                entry->set_team_id_ct(0);
+            }
+
+            SendMessageToGame(false, k_EMsgGCCStrike15_v2_MatchmakingGC2ClientReserve, reserve);
+            Platform::Print("TEST: sent draft\n");
+            return;
+        }
+
+        if (test.enabled && messageRead.TypeUnmasked() == k_EMsgGCCStrike15_v2_MatchmakingStop)
+        {
+            CMsgGCCStrike15_v2_MatchmakingGC2ClientUpdate update;
+            update.set_matchmaking(0);
+            SendMessageToGame(false, k_EMsgGCCStrike15_v2_MatchmakingGC2ClientUpdate, update);
+            Platform::Print("TEST: search cancelled\n");
+            return;
+        }
+
+        // log raw bytes of everything else so veto clicks can be decoded
+        if (test.enabled)
+        {
+            std::string hex;
+            for (uint32_t i = 0; i < size && i < 256; i++)
+            {
+                hex += std::format("{:02x}", static_cast<const uint8_t *>(data)[i]);
+            }
+            Platform::Print("TEST: received {} size={} {}\n", MessageName(messageRead.TypeUnmasked()), size, hex);
+        }
+
         switch (messageRead.TypeUnmasked())
         {
         case k_EMsgGCClientHello:
@@ -413,6 +535,17 @@ void ClientGC::BuildMatchmakingHello(CMsgGCCStrike15_v2_MatchmakingGC2ClientHell
     message.mutable_commendation()->set_cmd_leader(GetConfig().m_commendedLeader);
     message.set_player_level(GetConfig().m_level);
     message.set_player_cur_xp(GetConfig().m_xp);
+
+    const TestTournament test = LoadTestTournament();
+    if (test.enabled)
+    {
+        message.mutable_global_stats()->set_active_tournament_eventid(test.eventId);
+        FillEvent(*message.mutable_my_current_event(), test);
+        FillEvent(*message.add_my_current_event_stages(), test);
+        FillTeam(*message.mutable_my_current_team(), test.myTeam, AccountId());
+        FillTeam(*message.add_my_current_event_teams(), test.myTeam, AccountId());
+        FillTeam(*message.add_my_current_event_teams(), test.enemyTeam, 1);
+    }
 }
 
 void ClientGC::BuildClientWelcome(CMsgClientWelcome &message, const CMsgCStrike15Welcome &csWelcome,
