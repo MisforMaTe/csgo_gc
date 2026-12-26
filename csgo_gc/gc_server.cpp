@@ -12,11 +12,22 @@
 #include "gcsdk_gcmessages.pb.h"
 #include "gcsystemmsgs.pb.h"
 
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
+#include <fstream>
+
 // yuck!! needed for CSteamID (construct full id from account id)
 #include "steam/steamclientpublic.h"
 
 constexpr int MaxConnectMessages = 5;
 constexpr int ConnectMessageDelayBase = 5;
+
+// not in this project's message list, the number is from the game's own definitions
+constexpr uint32_t MsgServerReserve = 9105; // MatchmakingGC2ServerReserve
+
+// set while we wait for the server to answer a match order from the game
+static bool s_waitingForReservation;
 
 ServerGC::ServerGC()
 {
@@ -59,7 +70,32 @@ void ServerGC::HandleEvent(GCEvent type, uint64_t id, std::vector<uint8_t> &&buf
         break;
 
     case GCEvent::Tick:
+    {
         UpdateConnections();
+
+        uint32_t accountId = 0, gameType = 0;
+        {
+            std::ifstream request{ "csgo_gc/match_request.txt" };
+            request >> accountId >> gameType;
+        }
+
+        if (accountId)
+        {
+            std::remove("csgo_gc/match_request.txt");
+
+            CMsgGCCStrike15_v2_MatchmakingGC2ServerReserve reserve;
+            reserve.add_account_ids(accountId);
+            reserve.set_game_type(gameType);
+            reserve.set_match_id(static_cast<uint64_t>(time(nullptr)));
+
+            GCMessageWrite write{ MsgServerReserve, reserve };
+            uint32_t typeMasked = write.TypeMasked();
+            PostToHost(HostEvent::Message, typeMasked, std::move(write).TakeBuffer());
+
+            s_waitingForReservation = true;
+            Platform::Print("TEST: ordered reservation for account {} game_type {}\n", accountId, gameType);
+        }
+    }
         break;
 
     default:
@@ -88,6 +124,30 @@ void ServerGC::HandleMessage(uint32_t type, const void *data, uint32_t size)
         case k_EMsgGCCStrike15_v2_Server2GCClientValidate:
             // server doesn't want a response so ignore
             break;
+
+        case k_EMsgGCCStrike15_v2_MatchmakingServerReservationResponse:
+        {
+            CMsgGCCStrike15_v2_MatchmakingServerReservationResponse response;
+            if (!messageRead.ReadProtobuf(response))
+            {
+                Platform::Print("TEST: could not parse reservation response\n");
+                break;
+            }
+
+            Platform::Print("TEST: server answered, reservation {:x} map {}\n",
+                response.reservationid(), response.map());
+
+            if (s_waitingForReservation && response.reservationid())
+            {
+                s_waitingForReservation = false;
+                {
+                    std::ofstream ready{ "csgo_gc/match_ready.tmp" };
+                    ready << response.reservationid() << '\n';
+                }
+                std::rename("csgo_gc/match_ready.tmp", "csgo_gc/match_ready.txt");
+            }
+            break;
+        }
 
         case k_EMsgGC_IncrementKillCountAttribute:
             IncrementKillCountAttribute(messageRead);

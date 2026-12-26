@@ -15,6 +15,9 @@
 #include "gcsystemmsgs.pb.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
 #include <fstream>
 
 // FIXME: add to protos?
@@ -44,8 +47,6 @@ struct TestTournament
     int serverPort{ 27015 };
 };
 
-// the server only accepts a queued match if it holds the same number (and our account id)
-constexpr uint64_t TestReservationId = 0x1234abcd;
 static uint32_t s_testGameType;
 
 static const char *MapName(int mapId)
@@ -168,14 +169,8 @@ ClientGC::ClientGC(uint64_t steamId)
     StartThread();
 
     Platform::Print("ClientGC spawned for user {}\n", steamId);
-    Platform::Print("TEST: build 5 (reservation)\n");
+    Platform::Print("TEST: build 6 (server order)\n");
 
-    if (LoadTestTournament().enabled)
-    {
-        // the server runs "exec reservation" to load this
-        std::ofstream cfg{ "csgo/cfg/reservation.cfg" };
-        cfg << std::format("sv_mmqueue_reservation \"Q{:x},[{:x}]\"\n", TestReservationId, AccountId());
-    }
 }
 
 ClientGC::~ClientGC()
@@ -295,8 +290,31 @@ void ClientGC::HandleMessage(uint32_t type, const void *data, uint32_t size)
                 sscanf(test.serverIp.c_str(), "%u.%u.%u.%u", &a, &b, &c, &d);
                 const char *map = MapName(draft.drafts(5).mapid());
 
+                // ask the server's gc to reserve it, then wait for the number it got back
+                std::remove("csgo_gc/match_ready.txt");
+                {
+                    std::ofstream request{ "csgo_gc/match_request.tmp" };
+                    request << AccountId() << ' ' << s_testGameType << '\n';
+                }
+                std::remove("csgo_gc/match_request.txt");
+                std::rename("csgo_gc/match_request.tmp", "csgo_gc/match_request.txt");
+
+                uint64_t reservationId = 0;
+                for (int i = 0; i < 100 && !reservationId; i++)
+                {
+                    std::this_thread::sleep_for(std::chrono::milliseconds{ 100 });
+                    std::ifstream ready{ "csgo_gc/match_ready.txt" };
+                    ready >> reservationId;
+                }
+
+                if (!reservationId)
+                {
+                    Platform::Print("TEST: no answer from the server after 10 seconds\n");
+                    return;
+                }
+
                 CMsgGCCStrike15_v2_MatchmakingGC2ClientReserve reserve;
-                reserve.set_reservationid(TestReservationId);
+                reserve.set_reservationid(reservationId);
                 reserve.set_direct_udp_ip((a << 24) | (b << 16) | (c << 8) | d);
                 reserve.set_direct_udp_port(test.serverPort);
                 reserve.set_server_address(std::format("{}:{}", test.serverIp, test.serverPort));
