@@ -40,7 +40,28 @@ struct TestTournament
     TestTeam enemy{ 6, "fntc", "SE", "Fnatic" };
     int mapA{ 1 };
     int mapB{ 2 };
+    std::string serverIp{ "127.0.0.1" };
+    int serverPort{ 27015 };
 };
+
+// the server only accepts a queued match if it holds the same number (and our account id)
+constexpr uint64_t TestReservationId = 0x1234abcd;
+static uint32_t s_testGameType;
+
+static const char *MapName(int mapId)
+{
+    switch (mapId)
+    {
+    case 2: return "de_dust2";
+    case 3: return "de_train";
+    case 5: return "de_inferno";
+    case 6: return "de_nuke";
+    case 23: return "de_mirage";
+    case 24: return "de_cache";
+    case 32: return "de_overpass";
+    default: return "de_dust2";
+    }
+}
 
 // automatic opponent for testing on one PC. map numbers come from the client:
 // dust2, train, inferno, nuke, mirage, cache, overpass
@@ -108,6 +129,8 @@ static TestTournament LoadTestTournament()
         else if (key == "enemy_team_name") t.enemy.name = value;
         else if (key == "map_a") t.mapA = number;
         else if (key == "map_b") t.mapB = number;
+        else if (key == "server_ip") t.serverIp = value;
+        else if (key == "server_port") t.serverPort = number;
     }
 
     return t;
@@ -145,7 +168,14 @@ ClientGC::ClientGC(uint64_t steamId)
     StartThread();
 
     Platform::Print("ClientGC spawned for user {}\n", steamId);
-    Platform::Print("TEST: build 4 (opponent)\n");
+    Platform::Print("TEST: build 5 (reservation)\n");
+
+    if (LoadTestTournament().enabled)
+    {
+        // the server runs "exec reservation" to load this
+        std::ofstream cfg{ "csgo/cfg/reservation.cfg" };
+        cfg << std::format("sv_mmqueue_reservation \"Q{:x},[{:x}]\"\n", TestReservationId, AccountId());
+    }
 }
 
 ClientGC::~ClientGC()
@@ -214,6 +244,8 @@ void ClientGC::HandleMessage(uint32_t type, const void *data, uint32_t size)
             update.set_matchmaking(1);
             SendMessageToGame(false, k_EMsgGCCStrike15_v2_MatchmakingGC2ClientUpdate, update);
 
+            s_testGameType = start.game_type();
+
             // fresh best of one, nothing chosen yet. five bans, then entry six is the pick and side
             CDataGCCStrike15_v2_TournamentMatchDraft draft;
             draft.set_event_id(test.eventId);
@@ -255,6 +287,28 @@ void ClientGC::HandleMessage(uint32_t type, const void *data, uint32_t size)
             PlayOpponent(draft, test.enemy.id);
 
             SendMessageToGame(false, k_EMsgGCCStrike15_v2_DraftSummary, draft);
+
+            // veto finished, offer the match on the picked map
+            if (draft.drafts_size() == 6 && draft.drafts(5).mapid() && draft.drafts(5).team_id_ct())
+            {
+                unsigned a = 0, b = 0, c = 0, d = 0;
+                sscanf(test.serverIp.c_str(), "%u.%u.%u.%u", &a, &b, &c, &d);
+                const char *map = MapName(draft.drafts(5).mapid());
+
+                CMsgGCCStrike15_v2_MatchmakingGC2ClientReserve reserve;
+                reserve.set_reservationid(TestReservationId);
+                reserve.set_direct_udp_ip((a << 24) | (b << 16) | (c << 8) | d);
+                reserve.set_direct_udp_port(test.serverPort);
+                reserve.set_server_address(std::format("{}:{}", test.serverIp, test.serverPort));
+                reserve.set_map(map);
+                auto *reservation = reserve.mutable_reservation();
+                reservation->add_account_ids(AccountId());
+                reservation->set_game_type(s_testGameType);
+                reservation->set_match_id(1);
+
+                SendMessageToGame(false, k_EMsgGCCStrike15_v2_MatchmakingGC2ClientReserve, reserve);
+                Platform::Print("TEST: sent match reservation, map {} server {}:{}\n", map, test.serverIp, test.serverPort);
+            }
             return;
         }
 
