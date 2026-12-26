@@ -14,13 +14,14 @@
 #include "gcsdk_gcmessages.pb.h"
 #include "gcsystemmsgs.pb.h"
 
+#include <algorithm>
 #include <fstream>
 
 // FIXME: add to protos?
 constexpr int k_EMsgGCRequestInventoryRefresh = 1050;
 
 // Stage 1 tournament experiment. Active only if csgo_gc/tournament.txt exists.
-// The file holds key value lines so ids can be changed without rebuilding.
+// The file holds "key value" lines, so ids can be changed without rebuilding.
 struct TestTeam
 {
     int id;
@@ -40,6 +41,39 @@ struct TestTournament
     int mapA{ 1 };
     int mapB{ 2 };
 };
+
+// automatic opponent for testing on one PC. map numbers come from the client:
+// dust2, train, inferno, nuke, mirage, cache, overpass
+static void PlayOpponent(CDataGCCStrike15_v2_TournamentMatchDraft &draft, int enemyTeam)
+{
+    if (draft.drafts_size() != 6 || !draft.drafts(1).mapid())
+    {
+        return; // still our two bans
+    }
+
+    // entries 2 to 4 are the opponent's bans
+    std::vector<int> maps{ 2, 3, 5, 6, 23, 24, 32 };
+    for (const auto &entry : draft.drafts())
+    {
+        maps.erase(std::remove(maps.begin(), maps.end(), entry.mapid()), maps.end());
+    }
+
+    for (int i = 2; i <= 4; i++)
+    {
+        if (!draft.drafts(i).mapid() && !maps.empty())
+        {
+            size_t choice = static_cast<size_t>(rand()) % maps.size();
+            draft.mutable_drafts(i)->set_mapid(maps[choice]);
+            maps.erase(maps.begin() + choice);
+        }
+    }
+
+    // after our map pick, the opponent chooses to start CT
+    if (draft.drafts(5).mapid() && !draft.drafts(5).team_id_ct())
+    {
+        draft.mutable_drafts(5)->set_team_id_ct(enemyTeam);
+    }
+}
 
 // each line is "key value", the value may contain spaces
 static TestTournament LoadTestTournament()
@@ -111,7 +145,7 @@ ClientGC::ClientGC(uint64_t steamId)
     StartThread();
 
     Platform::Print("ClientGC spawned for user {}\n", steamId);
-    Platform::Print("TEST: build 3 (DraftSummary)\n");
+    Platform::Print("TEST: build 4 (opponent)\n");
 }
 
 ClientGC::~ClientGC()
@@ -217,6 +251,8 @@ void ClientGC::HandleMessage(uint32_t type, const void *data, uint32_t size)
             {
                 Platform::Print("TEST: entry {} mapid={} ct={}\n", i, draft.drafts(i).mapid(), draft.drafts(i).team_id_ct());
             }
+
+            PlayOpponent(draft, test.enemy.id);
 
             SendMessageToGame(false, k_EMsgGCCStrike15_v2_DraftSummary, draft);
             return;
