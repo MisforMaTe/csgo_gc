@@ -12,6 +12,70 @@ struct SteamNetworkingIdentity;
 #include "networking_client.h"
 #include "networking_server.h"
 
+#include <cstdio>
+#include <ctime>
+#include <fstream>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#undef SendMessage
+
+// when the game asks for a match, reserve this server for that player.
+// runs on the server's main thread, engine functions aren't safe elsewhere
+static void CheckMatchRequest()
+{
+    uint32_t accountId = 0;
+    {
+        std::ifstream request{ "csgo_gc/match_request.txt" };
+        request >> accountId;
+    }
+
+    if (!accountId)
+    {
+        return;
+    }
+
+    std::remove("csgo_gc/match_request.txt");
+
+    using CreateInterfaceFn = void *(*)(const char *, int *);
+    HMODULE engine = GetModuleHandleA("engine.dll");
+    auto createInterface = engine ? reinterpret_cast<CreateInterfaceFn>(GetProcAddress(engine, "CreateInterface")) : nullptr;
+    void *server = createInterface ? createInterface("VEngineServer023", nullptr) : nullptr;
+    if (!server)
+    {
+        Platform::Print("TEST: could not get the engine interface\n");
+        return;
+    }
+
+    // VEngineServer::ReserveServerForQueuedGame is entry 148 in this build's engine.dll
+    using ReserveFn = bool(__thiscall *)(void *, const char *);
+    ReserveFn reserve = reinterpret_cast<ReserveFn>((*static_cast<void ***>(server))[148]);
+
+    // "Q<reservation>,<match>,1:[account]" all hex except the 1
+    uint64_t reservationId = static_cast<uint64_t>(time(nullptr));
+    std::string text = std::format("Q{:x},{:x},1:[{:x}]", reservationId, reservationId, accountId);
+    bool result = reserve(server, text.c_str());
+    Platform::Print("TEST: ReserveServerForQueuedGame(\"{}\") returned {}\n", text, result ? 1 : 0);
+
+    if (result)
+    {
+        {
+            std::ofstream ready{ "csgo_gc/match_ready.tmp" };
+            ready << reservationId << '\n';
+        }
+        std::rename("csgo_gc/match_ready.tmp", "csgo_gc/match_ready.txt");
+    }
+}
+#else
+static void CheckMatchRequest()
+{
+}
+#endif
+
 static uint64_t GetUserSteamId(ISteamClient &steamClient, HSteamPipe pipe, HSteamUser user)
 {
     ISteamUser *interface = steamClient.GetISteamUser(user, pipe, STEAMUSER_INTERFACE_VERSION);
@@ -237,6 +301,8 @@ void SteamGameCoordinatorProxyServer::RunFrame()
             break;
         }
     }
+
+    CheckMatchRequest();
 
     // FIXME: remove this later
     m_gc.PostToGC(GCEvent::Tick, 0, nullptr, 0);
