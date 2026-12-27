@@ -15,6 +15,7 @@ struct SteamNetworkingIdentity;
 #include <cstdio>
 #include <ctime>
 #include <fstream>
+#include <sstream>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -29,17 +30,27 @@ struct SteamNetworkingIdentity;
 static void CheckMatchRequest()
 {
     static std::string pendingAccounts; // "[id][id]" in hex
+    static std::string pendingSeats; // same format, CT players first then T
     static time_t reserveTime;
 
-    // "map account account ..."
-    std::string map, requestAccounts;
+    // first line "map account account ...", second line the accounts in seat order
+    std::string map, requestAccounts, requestSeats;
     {
         std::ifstream request{ "csgo_gc/match_request.txt" };
+        std::string line;
         uint32_t accountId = 0;
-        request >> map;
-        while (request >> accountId)
+        std::getline(request, line);
+        std::istringstream accountWords{ line };
+        accountWords >> map;
+        while (accountWords >> accountId)
         {
             requestAccounts += std::format("[{:x}]", accountId);
+        }
+        std::getline(request, line);
+        std::istringstream seatWords{ line };
+        while (seatWords >> accountId)
+        {
+            requestSeats += std::format("[{:x}]", accountId);
         }
     }
 
@@ -73,6 +84,7 @@ static void CheckMatchRequest()
         reinterpret_cast<CommandFn>(functions[37])(server, command.c_str());
 
         pendingAccounts = requestAccounts;
+        pendingSeats = requestSeats;
         reserveTime = time(nullptr) + 5;
         Platform::Print("TEST: changing map to {}\n", map);
         return;
@@ -90,6 +102,17 @@ static void CheckMatchRequest()
     std::string text = std::format("Q{:x},{:x},1:{}", reservationId, reservationId, accounts);
     bool result = reserve(server, text.c_str());
     Platform::Print("TEST: ReserveServerForQueuedGame(\"{}\") returned {}\n", text, result ? 1 : 0);
+
+    if (result && !pendingSeats.empty())
+    {
+        // only the accounts above have to accept. the text setting is what the game
+        // code reads to pick sides, so change it afterwards to the seat order
+        using CommandFn = void(__thiscall *)(void *, const char *);
+        std::string command = std::format("sv_mmqueue_reservation \"Q{:x},{:x},1:{}\"\n",
+            reservationId, reservationId, pendingSeats);
+        reinterpret_cast<CommandFn>(functions[37])(server, command.c_str());
+        Platform::Print("TEST: seats {}\n", pendingSeats);
+    }
 
     if (result)
     {
