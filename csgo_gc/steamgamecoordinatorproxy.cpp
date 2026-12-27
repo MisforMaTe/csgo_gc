@@ -28,21 +28,26 @@ struct SteamNetworkingIdentity;
 // for that player. runs on the server's main thread, engine functions aren't safe elsewhere
 static void CheckMatchRequest()
 {
-    static uint32_t pendingAccountId;
+    static std::string pendingAccounts; // "[id][id]" in hex
     static time_t reserveTime;
 
-    uint32_t requestAccountId = 0;
-    std::string map;
+    // "map account account ..."
+    std::string map, requestAccounts;
     {
         std::ifstream request{ "csgo_gc/match_request.txt" };
-        request >> requestAccountId >> map;
+        uint32_t accountId = 0;
+        request >> map;
+        while (request >> accountId)
+        {
+            requestAccounts += std::format("[{:x}]", accountId);
+        }
     }
 
-    if (requestAccountId)
+    if (!requestAccounts.empty())
     {
         std::remove("csgo_gc/match_request.txt");
     }
-    else if (!pendingAccountId || time(nullptr) < reserveTime)
+    else if (pendingAccounts.empty() || time(nullptr) < reserveTime)
     {
         return;
     }
@@ -59,7 +64,7 @@ static void CheckMatchRequest()
 
     void **functions = *static_cast<void ***>(server);
 
-    if (requestAccountId)
+    if (!requestAccounts.empty())
     {
         // VEngineServer::ServerCommand is entry 37. the map load blocks the server,
         // so a few seconds later it's either done or frames haven't run yet
@@ -67,22 +72,22 @@ static void CheckMatchRequest()
         std::string command = std::format("changelevel {}\n", map);
         reinterpret_cast<CommandFn>(functions[37])(server, command.c_str());
 
-        pendingAccountId = requestAccountId;
+        pendingAccounts = requestAccounts;
         reserveTime = time(nullptr) + 5;
         Platform::Print("TEST: changing map to {}\n", map);
         return;
     }
 
-    uint32_t accountId = pendingAccountId;
-    pendingAccountId = 0;
+    std::string accounts = pendingAccounts;
+    pendingAccounts.clear();
 
     // VEngineServer::ReserveServerForQueuedGame is entry 148 in this build's engine.dll
     using ReserveFn = bool(__thiscall *)(void *, const char *);
     ReserveFn reserve = reinterpret_cast<ReserveFn>(functions[148]);
 
-    // "Q<reservation>,<match>,1:[account]" all hex except the 1
+    // "Q<reservation>,<match>,1:[account][account]" all hex except the 1
     uint64_t reservationId = static_cast<uint64_t>(time(nullptr));
-    std::string text = std::format("Q{:x},{:x},1:[{:x}]", reservationId, reservationId, accountId);
+    std::string text = std::format("Q{:x},{:x},1:{}", reservationId, reservationId, accounts);
     bool result = reserve(server, text.c_str());
     Platform::Print("TEST: ReserveServerForQueuedGame(\"{}\") returned {}\n", text, result ? 1 : 0);
 

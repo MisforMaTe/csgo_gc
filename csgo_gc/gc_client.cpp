@@ -19,6 +19,19 @@
 #include <cstdlib>
 #include <ctime>
 #include <fstream>
+#include <sstream>
+#include <vector>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#undef SendMessage
+#pragma comment(lib, "ws2_32.lib")
+#endif
 
 // FIXME: add to protos?
 constexpr int k_EMsgGCRequestInventoryRefresh = 1050;
@@ -41,60 +54,111 @@ struct TestTournament
     std::string stageName{ "Preliminary Stage" };
     TestTeam mine{ 31, "vp", "PL", "Virtus.Pro" };
     TestTeam enemy{ 6, "fntc", "SE", "Fnatic" };
-    int mapA{ 1 };
-    int mapB{ 2 };
-    std::string serverIp{ "127.0.0.1" };
-    int serverPort{ 27015 };
+    std::string hubIp; // the PC running hub.py and srcds, use its LAN address
 };
 
-static uint32_t s_testGameType;
-
-static const char *MapName(int mapId)
+// connection to hub.py, which holds the draft both lobbies see
+namespace Hub
 {
-    switch (mapId)
+#ifdef _WIN32
+static SOCKET s_socket = INVALID_SOCKET;
+static std::string s_buffer;
+static time_t s_nextTry;
+
+static void Disconnect()
+{
+    if (s_socket != INVALID_SOCKET)
     {
-    case 2: return "de_dust2";
-    case 3: return "de_train";
-    case 5: return "de_inferno";
-    case 6: return "de_nuke";
-    case 23: return "de_mirage";
-    case 24: return "de_cache";
-    case 32: return "de_overpass";
-    default: return "de_dust2";
+        closesocket(s_socket);
+        s_socket = INVALID_SOCKET;
+    }
+    s_buffer.clear();
+}
+
+static void Send(const std::string &line)
+{
+    std::string data = line + "\n";
+    if (s_socket == INVALID_SOCKET || send(s_socket, data.data(), static_cast<int>(data.size()), 0) <= 0)
+    {
+        Platform::Print("TEST: not connected to the hub, is hub.py running?\n");
+        Disconnect();
     }
 }
 
-// automatic opponent for testing on one PC. map numbers come from the client:
-// dust2, train, inferno, nuke, mirage, cache, overpass
-static void PlayOpponent(CDataGCCStrike15_v2_TournamentMatchDraft &draft, int enemyTeam)
+static void Connect(const std::string &ip, const std::string &hello)
 {
-    if (draft.drafts_size() != 6 || !draft.drafts(1).mapid())
+    if (s_socket != INVALID_SOCKET || ip.empty() || time(nullptr) < s_nextTry)
     {
-        return; // still our two bans
+        return;
+    }
+    s_nextTry = time(nullptr) + 5;
+
+    static WSADATA data;
+    static int started = WSAStartup(MAKEWORD(2, 2), &data);
+    if (started != 0)
+    {
+        return;
     }
 
-    // entries 2 to 4 are the opponent's bans
-    std::vector<int> maps{ 2, 3, 5, 6, 23, 24, 32 };
-    for (const auto &entry : draft.drafts())
+    SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    u_long nonBlocking = 1;
+    ioctlsocket(sock, FIONBIO, &nonBlocking);
+
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(27100);
+    inet_pton(AF_INET, ip.c_str(), &address.sin_addr);
+    connect(sock, reinterpret_cast<sockaddr *>(&address), sizeof(address));
+
+    fd_set writable;
+    FD_ZERO(&writable);
+    FD_SET(sock, &writable);
+    timeval timeout{ 0, 200000 };
+    if (select(0, nullptr, &writable, nullptr, &timeout) != 1)
     {
-        maps.erase(std::remove(maps.begin(), maps.end(), entry.mapid()), maps.end());
+        closesocket(sock);
+        return;
     }
 
-    for (int i = 2; i <= 4; i++)
+    s_socket = sock;
+    Platform::Print("TEST: connected to the hub\n");
+    Send(hello);
+}
+
+// complete lines received since the last call
+static std::vector<std::string> Poll()
+{
+    std::vector<std::string> lines;
+    if (s_socket == INVALID_SOCKET)
     {
-        if (!draft.drafts(i).mapid() && !maps.empty())
-        {
-            size_t choice = static_cast<size_t>(rand()) % maps.size();
-            draft.mutable_drafts(i)->set_mapid(maps[choice]);
-            maps.erase(maps.begin() + choice);
-        }
+        return lines;
     }
 
-    // after our map pick, the opponent chooses to start CT
-    if (draft.drafts(5).mapid() && !draft.drafts(5).team_id_ct())
+    char chunk[1024];
+    int received = recv(s_socket, chunk, sizeof(chunk), 0);
+    if (received == 0 || (received < 0 && WSAGetLastError() != WSAEWOULDBLOCK))
     {
-        draft.mutable_drafts(5)->set_team_id_ct(enemyTeam);
+        Disconnect();
+        return lines;
     }
+    if (received > 0)
+    {
+        s_buffer.append(chunk, received);
+    }
+
+    size_t end;
+    while ((end = s_buffer.find('\n')) != std::string::npos)
+    {
+        lines.push_back(s_buffer.substr(0, end));
+        s_buffer.erase(0, end + 1);
+    }
+    return lines;
+}
+#else
+static void Send(const std::string &) {}
+static void Connect(const std::string &, const std::string &) {}
+static std::vector<std::string> Poll() { return {}; }
+#endif
 }
 
 // each line is "key value", the value may contain spaces
@@ -128,10 +192,7 @@ static TestTournament LoadTestTournament()
         else if (key == "enemy_team_tag") t.enemy.tag = value;
         else if (key == "enemy_team_flag") t.enemy.flag = value;
         else if (key == "enemy_team_name") t.enemy.name = value;
-        else if (key == "map_a") t.mapA = number;
-        else if (key == "map_b") t.mapB = number;
-        else if (key == "server_ip") t.serverIp = value;
-        else if (key == "server_port") t.serverPort = number;
+        else if (key == "hub_ip") t.hubIp = value;
     }
 
     return t;
@@ -169,7 +230,7 @@ ClientGC::ClientGC(uint64_t steamId)
     StartThread();
 
     Platform::Print("ClientGC spawned for user {}\n", steamId);
-    Platform::Print("TEST: build 7 (map change)\n");
+    Platform::Print("TEST: build 8 (hub)\n");
 
 }
 
@@ -200,7 +261,87 @@ void ClientGC::HandleEvent(GCEvent type, uint64_t id, std::vector<uint8_t> &&buf
         break;
 
     case GCEvent::Tick:
+    {
         InventoryUpdate();
+
+        static TestTournament test;
+        static time_t nextLoad;
+        if (time(nullptr) >= nextLoad)
+        {
+            test = LoadTestTournament();
+            nextLoad = time(nullptr) + 5;
+        }
+        if (!test.enabled)
+        {
+            break;
+        }
+
+        Hub::Connect(test.hubIp, std::format("HELLO {} {}", AccountId(), test.mine.id));
+
+        for (const std::string &line : Hub::Poll())
+        {
+            std::istringstream words{ line };
+            std::string command;
+            words >> command;
+
+            if (command == "DRAFT")
+            {
+                int teamA = 0, teamB = 0;
+                words >> teamA >> teamB;
+
+                CDataGCCStrike15_v2_TournamentMatchDraft draft;
+                draft.set_event_id(test.eventId);
+                draft.set_event_stage_id(test.stageId);
+                draft.set_team_id_0(teamA);
+                draft.set_team_id_1(teamB);
+                draft.set_maps_count(1);
+                draft.set_maps_current(0);
+                draft.set_team_id_start(teamA);
+                draft.set_team_id_veto1(teamA);
+                draft.set_team_id_pickn(teamA);
+                for (int i = 0; i < 6; i++)
+                {
+                    int mapId = 0, ct = 0;
+                    words >> mapId >> ct;
+                    auto *entry = draft.add_drafts();
+                    entry->set_mapid(mapId);
+                    entry->set_team_id_ct(ct);
+                }
+                SendMessageToGame(false, k_EMsgGCCStrike15_v2_DraftSummary, draft);
+            }
+            else if (command == "MATCH")
+            {
+                uint64_t reservationId = 0;
+                int port = 0;
+                std::string map;
+                uint32_t gameType = 0;
+                words >> reservationId >> port >> map >> gameType;
+
+                unsigned a = 0, b = 0, c = 0, d = 0;
+                sscanf(test.hubIp.c_str(), "%u.%u.%u.%u", &a, &b, &c, &d);
+
+                CMsgGCCStrike15_v2_MatchmakingGC2ClientReserve reserve;
+                reserve.set_reservationid(reservationId);
+                reserve.set_direct_udp_ip((a << 24) | (b << 16) | (c << 8) | d);
+                reserve.set_direct_udp_port(port);
+                reserve.set_server_address(std::format("{}:{}", test.hubIp, port));
+                reserve.set_map(map);
+                auto *reservation = reserve.mutable_reservation();
+                reservation->add_account_ids(AccountId());
+                reservation->set_game_type(gameType);
+                reservation->set_match_id(1);
+
+                SendMessageToGame(false, k_EMsgGCCStrike15_v2_MatchmakingGC2ClientReserve, reserve);
+                Platform::Print("TEST: match offered, map {} server {}:{}\n", map, test.hubIp, port);
+            }
+            else if (command == "CANCEL")
+            {
+                CMsgGCCStrike15_v2_MatchmakingGC2ClientUpdate update;
+                update.set_matchmaking(0);
+                SendMessageToGame(false, k_EMsgGCCStrike15_v2_MatchmakingGC2ClientUpdate, update);
+            }
+        }
+    }
         break;
 
     default:
@@ -221,6 +362,8 @@ void ClientGC::HandleMessage(uint32_t type, const void *data, uint32_t size)
     if (messageRead.IsProtobuf())
     {
         const TestTournament test = LoadTestTournament();
+        const std::string hello = std::format("HELLO {} {}", AccountId(), test.mine.id);
+
         if (test.enabled && messageRead.TypeUnmasked() == k_EMsgGCCStrike15_v2_MatchmakingStart)
         {
             CMsgGCCStrike15_v2_MatchmakingStart start;
@@ -231,40 +374,18 @@ void ClientGC::HandleMessage(uint32_t type, const void *data, uint32_t size)
             }
 
             const TournamentMatchSetup &setup = start.tournament_match();
-            Platform::Print("TEST: start game_type={} tournament_match={} event={} stage={} ct={} t={}\n",
-                start.game_type(), start.has_tournament_match(), setup.event_id(),
-                setup.event_stage_id(), setup.team_id_ct(), setup.team_id_t());
+            int enemy = setup.team_id_ct() == test.mine.id ? setup.team_id_t() : setup.team_id_ct();
 
             CMsgGCCStrike15_v2_MatchmakingGC2ClientUpdate update;
             update.set_matchmaking(1);
             SendMessageToGame(false, k_EMsgGCCStrike15_v2_MatchmakingGC2ClientUpdate, update);
 
-            s_testGameType = start.game_type();
-
-            // fresh best of one, nothing chosen yet. five bans, then entry six is the pick and side
-            CDataGCCStrike15_v2_TournamentMatchDraft draft;
-            draft.set_event_id(test.eventId);
-            draft.set_event_stage_id(test.stageId);
-            draft.set_team_id_0(test.mine.id);
-            draft.set_team_id_1(test.enemy.id);
-            draft.set_maps_count(1);
-            draft.set_maps_current(0);
-            draft.set_team_id_start(test.mine.id);
-            draft.set_team_id_veto1(test.mine.id);
-            draft.set_team_id_pickn(test.mine.id);
-            for (int i = 0; i < 6; i++)
-            {
-                auto *entry = draft.add_drafts();
-                entry->set_mapid(0);
-                entry->set_team_id_ct(0);
-            }
-
-            SendMessageToGame(false, k_EMsgGCCStrike15_v2_DraftSummary, draft);
-            Platform::Print("TEST: sent DraftSummary (9162) event={} teams={} vs {}\n", draft.event_id(), draft.team_id_0(), draft.team_id_1());
+            Hub::Connect(test.hubIp, hello);
+            Hub::Send(std::format("QUEUE {} {} {}", test.mine.id, enemy, start.game_type()));
             return;
         }
 
-        // the client uploads each choice as an edited copy of the draft, send it back
+        // the client uploads each choice as an edited copy of the draft
         if (test.enabled && messageRead.TypeUnmasked() == k_EMsgGCCStrike15_v2_DraftSummary)
         {
             CDataGCCStrike15_v2_TournamentMatchDraft draft;
@@ -274,59 +395,12 @@ void ClientGC::HandleMessage(uint32_t type, const void *data, uint32_t size)
                 return;
             }
 
-            for (int i = 0; i < draft.drafts_size(); i++)
+            std::string line = "PICK";
+            for (const auto &entry : draft.drafts())
             {
-                Platform::Print("TEST: entry {} mapid={} ct={}\n", i, draft.drafts(i).mapid(), draft.drafts(i).team_id_ct());
+                line += std::format(" {} {}", entry.mapid(), entry.team_id_ct());
             }
-
-            PlayOpponent(draft, test.enemy.id);
-
-            SendMessageToGame(false, k_EMsgGCCStrike15_v2_DraftSummary, draft);
-
-            // veto finished, offer the match on the picked map
-            if (draft.drafts_size() == 6 && draft.drafts(5).mapid() && draft.drafts(5).team_id_ct())
-            {
-                unsigned a = 0, b = 0, c = 0, d = 0;
-                sscanf(test.serverIp.c_str(), "%u.%u.%u.%u", &a, &b, &c, &d);
-                const char *map = MapName(draft.drafts(5).mapid());
-
-                // ask the server's gc to reserve it, then wait for the number it got back
-                std::remove("csgo_gc/match_ready.txt");
-                {
-                    std::ofstream request{ "csgo_gc/match_request.tmp" };
-                    request << AccountId() << ' ' << map << '\n';
-                }
-                std::remove("csgo_gc/match_request.txt");
-                std::rename("csgo_gc/match_request.tmp", "csgo_gc/match_request.txt");
-
-                uint64_t reservationId = 0;
-                for (int i = 0; i < 600 && !reservationId; i++)
-                {
-                    std::this_thread::sleep_for(std::chrono::milliseconds{ 100 });
-                    std::ifstream ready{ "csgo_gc/match_ready.txt" };
-                    ready >> reservationId;
-                }
-
-                if (!reservationId)
-                {
-                    Platform::Print("TEST: no answer from the server after 60 seconds\n");
-                    return;
-                }
-
-                CMsgGCCStrike15_v2_MatchmakingGC2ClientReserve reserve;
-                reserve.set_reservationid(reservationId);
-                reserve.set_direct_udp_ip((a << 24) | (b << 16) | (c << 8) | d);
-                reserve.set_direct_udp_port(test.serverPort);
-                reserve.set_server_address(std::format("{}:{}", test.serverIp, test.serverPort));
-                reserve.set_map(map);
-                auto *reservation = reserve.mutable_reservation();
-                reservation->add_account_ids(AccountId());
-                reservation->set_game_type(s_testGameType);
-                reservation->set_match_id(1);
-
-                SendMessageToGame(false, k_EMsgGCCStrike15_v2_MatchmakingGC2ClientReserve, reserve);
-                Platform::Print("TEST: sent match reservation, map {} server {}:{}\n", map, test.serverIp, test.serverPort);
-            }
+            Hub::Send(line);
             return;
         }
 
@@ -335,7 +409,7 @@ void ClientGC::HandleMessage(uint32_t type, const void *data, uint32_t size)
             CMsgGCCStrike15_v2_MatchmakingGC2ClientUpdate update;
             update.set_matchmaking(0);
             SendMessageToGame(false, k_EMsgGCCStrike15_v2_MatchmakingGC2ClientUpdate, update);
-            Platform::Print("TEST: search cancelled\n");
+            Hub::Send("CANCEL");
             return;
         }
 
