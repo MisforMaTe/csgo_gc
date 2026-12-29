@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <shellapi.h>
 #include <wchar.h>
 #include <array>
 #include <string>
@@ -123,8 +124,98 @@ static void *LoadModuleAndFindSymbol(const wchar_t *abosoluteModulePath, const c
     return function;
 }
 
+// every launch has to carry these, however the exe was started
+#if defined(DEDICATED)
+static const wchar_t *const RequiredArgs[] = { L"-insecure" };
+#else
+static const wchar_t *const RequiredArgs[] = { L"-steam", L"-insecure", L"-legacyscaleformui" };
+#endif
+
+// returns false if nothing was missing. otherwise runs this exe again with the
+// missing options added, waits for it and passes on its exit code
+static bool RelaunchWithRequiredArgs(int &exitCode)
+{
+    // never carry on without the options, even if something below fails
+    exitCode = 1;
+
+    int argc = 0;
+    wchar_t **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv)
+    {
+        ErrorMessageBox(L"Could not read the command line:\n%ls", LastErrorString());
+        return true;
+    }
+
+    std::wstring missing;
+    for (const wchar_t *required : RequiredArgs)
+    {
+        bool present = false;
+        for (int i = 1; i < argc; i++)
+        {
+            present |= !_wcsicmp(argv[i], required);
+        }
+
+        if (!present)
+        {
+            missing.append(L" ").append(required);
+        }
+    }
+
+    LocalFree(argv);
+
+    if (missing.empty())
+    {
+        return false;
+    }
+
+    wchar_t exePath[MAX_PATH];
+    DWORD length = GetModuleFileNameW(nullptr, exePath, std::size(exePath));
+    if (!length || length == std::size(exePath))
+    {
+        ErrorMessageBox(L"GetModuleFileName failed:\n%ls", LastErrorString());
+        return true;
+    }
+
+    // skip past the exe name in the original command line
+    const wchar_t *rest = GetCommandLineW();
+    for (bool quoted = false; *rest && (quoted || (*rest != L' ' && *rest != L'\t')); rest++)
+    {
+        quoted ^= (*rest == L'"');
+    }
+
+    // missing options go first, so nothing typed after them can swallow them
+    std::wstring commandLine = L"\"";
+    commandLine.append(exePath).append(L"\"").append(missing).append(rest);
+
+    STARTUPINFOW startupInfo{};
+    startupInfo.cb = sizeof(startupInfo);
+    PROCESS_INFORMATION process{};
+
+    if (!CreateProcessW(exePath, commandLine.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startupInfo, &process))
+    {
+        ErrorMessageBox(L"Could not restart with%ls:\n%ls", missing.c_str(), LastErrorString());
+        return true;
+    }
+
+    WaitForSingleObject(process.hProcess, INFINITE);
+
+    DWORD code = 1;
+    GetExitCodeProcess(process.hProcess, &code);
+    exitCode = static_cast<int>(code);
+
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    return true;
+}
+
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nShowCmd)
 {
+    int exitCode;
+    if (RelaunchWithRequiredArgs(exitCode))
+    {
+        return exitCode;
+    }
+
     wchar_t baseDir[MAX_PATH];
     wchar_t modulePath[MAX_PATH];
 
