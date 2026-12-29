@@ -116,6 +116,12 @@ static void CheckMatchRequest()
 
     if (result)
     {
+        // each match gets its own round backup files. the backup vote lists only 10,
+        // highest round number first, so older matches' files would crowd out this one
+        using CommandFn = void(__thiscall *)(void *, const char *);
+        std::string backup = std::format("mp_backup_round_file backup_{:x}\n", reservationId);
+        reinterpret_cast<CommandFn>(functions[37])(server, backup.c_str());
+
         {
             std::ofstream ready{ "csgo_gc/match_ready.tmp" };
             ready << reservationId << '\n';
