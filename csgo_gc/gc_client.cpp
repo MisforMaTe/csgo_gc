@@ -52,6 +52,8 @@ struct TestTournament
     std::string eventName{ "2018 ELEAGUE Boston" };
     int stageId{ 1 };
     std::string stageName{ "Preliminary Stage" };
+    int stage2Id{ 2 }; // picking this stage in the menu makes the match a BO3
+    std::string stage2Name{ "Grand Final" };
     TestTeam mine{ 31, "vp", "PL", "Virtus.Pro" };
     TestTeam enemy{ 6, "fntc", "SE", "Fnatic" };
     std::string hubIp; // the PC running hub.py and srcds, use its LAN address
@@ -184,6 +186,8 @@ static TestTournament LoadTestTournament()
         else if (key == "event_name") t.eventName = value;
         else if (key == "stage_id") t.stageId = number;
         else if (key == "stage_name") t.stageName = value;
+        else if (key == "stage2_id") t.stage2Id = number;
+        else if (key == "stage2_name") t.stage2Name = value;
         else if (key == "my_team_id") t.mine.id = number;
         else if (key == "my_team_tag") t.mine.tag = value;
         else if (key == "my_team_flag") t.mine.flag = value;
@@ -230,7 +234,7 @@ ClientGC::ClientGC(uint64_t steamId)
     StartThread();
 
     Platform::Print("ClientGC spawned for user {}\n", steamId);
-    Platform::Print("TEST: build 8 (hub)\n");
+    Platform::Print("TEST: build 9 (bo3)\n");
 
 }
 
@@ -286,23 +290,22 @@ void ClientGC::HandleEvent(GCEvent type, uint64_t id, std::vector<uint8_t> &&buf
 
             if (command == "DRAFT")
             {
-                int teamA = 0, teamB = 0;
-                words >> teamA >> teamB;
+                int teamA = 0, teamB = 0, stage = 0, mapCount = 0;
+                words >> teamA >> teamB >> stage >> mapCount;
 
                 CDataGCCStrike15_v2_TournamentMatchDraft draft;
                 draft.set_event_id(test.eventId);
-                draft.set_event_stage_id(test.stageId);
+                draft.set_event_stage_id(stage);
                 draft.set_team_id_0(teamA);
                 draft.set_team_id_1(teamB);
-                draft.set_maps_count(1);
+                draft.set_maps_count(mapCount);
                 draft.set_maps_current(0);
                 draft.set_team_id_start(teamA);
                 draft.set_team_id_veto1(teamA);
                 draft.set_team_id_pickn(teamA);
-                for (int i = 0; i < 6; i++)
+                int mapId = 0, ct = 0;
+                while (words >> mapId >> ct)
                 {
-                    int mapId = 0, ct = 0;
-                    words >> mapId >> ct;
                     auto *entry = draft.add_drafts();
                     entry->set_mapid(mapId);
                     entry->set_team_id_ct(ct);
@@ -381,7 +384,7 @@ void ClientGC::HandleMessage(uint32_t type, const void *data, uint32_t size)
             SendMessageToGame(false, k_EMsgGCCStrike15_v2_MatchmakingGC2ClientUpdate, update);
 
             Hub::Connect(test.hubIp, hello);
-            Hub::Send(std::format("QUEUE {} {} {}", test.mine.id, enemy, start.game_type()));
+            Hub::Send(std::format("QUEUE {} {} {} {}", test.mine.id, enemy, start.game_type(), setup.event_stage_id()));
             return;
         }
 
@@ -771,6 +774,10 @@ void ClientGC::BuildMatchmakingHello(CMsgGCCStrike15_v2_MatchmakingGC2ClientHell
         message.mutable_global_stats()->set_required_appid_version2(0);
         FillEvent(*message.mutable_my_current_event(), test);
         FillEvent(*message.add_my_current_event_stages(), test);
+        TournamentEvent *stage2 = message.add_my_current_event_stages();
+        FillEvent(*stage2, test);
+        stage2->set_event_stage_id(test.stage2Id);
+        stage2->set_event_stage_name(test.stage2Name);
         FillTeam(*message.mutable_my_current_team(), test.mine, AccountId());
         FillTeam(*message.add_my_current_event_teams(), test.mine, AccountId());
         FillTeam(*message.add_my_current_event_teams(), test.enemy, 1);
