@@ -32,9 +32,14 @@ static void CheckMatchRequest()
     static std::string pendingAccounts; // "[id][id]" in hex
     static std::string pendingSeats; // same format, CT players first then T
     static time_t reserveTime;
+    static uint64_t lastReservation; // kept for the later maps of a series
+    static std::string reseatCommand;
+    static time_t reseatTime;
 
-    // first line "map account account ...", second line the accounts in seat order
+    // first line "map account account ...", second line the accounts in seat order,
+    // third line "next" for a later map of a series
     std::string map, requestAccounts, requestSeats;
+    bool nextMap = false;
     {
         std::ifstream request{ "csgo_gc/match_request.txt" };
         std::string line;
@@ -52,13 +57,17 @@ static void CheckMatchRequest()
         {
             requestSeats += std::format("[{:x}]", accountId);
         }
+        line.clear();
+        std::getline(request, line);
+        nextMap = line.starts_with("next");
     }
 
     if (!requestAccounts.empty())
     {
         std::remove("csgo_gc/match_request.txt");
     }
-    else if (pendingAccounts.empty() || time(nullptr) < reserveTime)
+    else if ((pendingAccounts.empty() || time(nullptr) < reserveTime)
+        && (reseatCommand.empty() || time(nullptr) < reseatTime))
     {
         return;
     }
@@ -81,12 +90,38 @@ static void CheckMatchRequest()
         // so a few seconds later it's either done or frames haven't run yet
         using CommandFn = void(__thiscall *)(void *, const char *);
         std::string command = std::format("changelevel {}\n", map);
+        reseatCommand.clear();
+
+        if (nextMap && lastReservation)
+        {
+            // the players stay connected, so keep their reservation and only reorder
+            // the seats. set again after the load in case the map change resets it
+            reseatCommand = std::format("sv_mmqueue_reservation \"Q{:x},{:x},1:{}\"\n",
+                lastReservation, lastReservation, requestSeats);
+            reseatTime = time(nullptr) + 5;
+            std::string backup = std::format("mp_backup_round_file backup_{:x}_{}\n", lastReservation, map);
+            reinterpret_cast<CommandFn>(functions[37])(server, reseatCommand.c_str());
+            reinterpret_cast<CommandFn>(functions[37])(server, backup.c_str());
+            reinterpret_cast<CommandFn>(functions[37])(server, command.c_str());
+            pendingAccounts.clear();
+            Platform::Print("TEST: next map {}, seats {}\n", map, requestSeats);
+            return;
+        }
+
         reinterpret_cast<CommandFn>(functions[37])(server, command.c_str());
 
         pendingAccounts = requestAccounts;
         pendingSeats = requestSeats;
         reserveTime = time(nullptr) + 5;
         Platform::Print("TEST: changing map to {}\n", map);
+        return;
+    }
+
+    if (!reseatCommand.empty())
+    {
+        using CommandFn = void(__thiscall *)(void *, const char *);
+        reinterpret_cast<CommandFn>(functions[37])(server, reseatCommand.c_str());
+        reseatCommand.clear();
         return;
     }
 
@@ -116,6 +151,8 @@ static void CheckMatchRequest()
 
     if (result)
     {
+        lastReservation = reservationId;
+
         // each match gets its own round backup files. the backup vote lists only 10,
         // highest round number first, so older matches' files would crowd out this one
         using CommandFn = void(__thiscall *)(void *, const char *);
