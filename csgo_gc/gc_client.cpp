@@ -59,6 +59,33 @@ struct TestTournament
     std::string hubIp; // the PC running hub.py and srcds, use its LAN address
 };
 
+// "reservation port map gametype" of a match this player can get back into, or empty
+static std::string s_ongoingMatch;
+
+static void FillReserve(CMsgGCCStrike15_v2_MatchmakingGC2ClientReserve &reserve,
+    const std::string &hubIp, const std::string &details, uint32_t accountId)
+{
+    uint64_t reservationId = 0;
+    int port = 0;
+    std::string map;
+    uint32_t gameType = 0;
+    std::istringstream words{ details };
+    words >> reservationId >> port >> map >> gameType;
+
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    sscanf(hubIp.c_str(), "%u.%u.%u.%u", &a, &b, &c, &d);
+
+    reserve.set_reservationid(reservationId);
+    reserve.set_direct_udp_ip((a << 24) | (b << 16) | (c << 8) | d);
+    reserve.set_direct_udp_port(port);
+    reserve.set_server_address(std::format("{}:{}", hubIp, port));
+    reserve.set_map(map);
+    auto *reservation = reserve.mutable_reservation();
+    reservation->add_account_ids(accountId);
+    reservation->set_game_type(gameType);
+    reservation->set_match_id(1);
+}
+
 // connection to hub.py, which holds the draft both lobbies see
 namespace Hub
 {
@@ -234,7 +261,7 @@ ClientGC::ClientGC(uint64_t steamId)
     StartThread();
 
     Platform::Print("ClientGC spawned for user {}\n", steamId);
-    Platform::Print("TEST: build 9 (bo3)\n");
+    Platform::Print("TEST: build 10 (reconnect)\n");
 
 }
 
@@ -314,28 +341,33 @@ void ClientGC::HandleEvent(GCEvent type, uint64_t id, std::vector<uint8_t> &&buf
             }
             else if (command == "MATCH")
             {
-                uint64_t reservationId = 0;
-                int port = 0;
-                std::string map;
-                uint32_t gameType = 0;
-                words >> reservationId >> port >> map >> gameType;
-
-                unsigned a = 0, b = 0, c = 0, d = 0;
-                sscanf(test.hubIp.c_str(), "%u.%u.%u.%u", &a, &b, &c, &d);
+                std::string details;
+                std::getline(words, details);
 
                 CMsgGCCStrike15_v2_MatchmakingGC2ClientReserve reserve;
-                reserve.set_reservationid(reservationId);
-                reserve.set_direct_udp_ip((a << 24) | (b << 16) | (c << 8) | d);
-                reserve.set_direct_udp_port(port);
-                reserve.set_server_address(std::format("{}:{}", test.hubIp, port));
-                reserve.set_map(map);
-                auto *reservation = reserve.mutable_reservation();
-                reservation->add_account_ids(AccountId());
-                reservation->set_game_type(gameType);
-                reservation->set_match_id(1);
+                FillReserve(reserve, test.hubIp, details, AccountId());
 
                 SendMessageToGame(false, k_EMsgGCCStrike15_v2_MatchmakingGC2ClientReserve, reserve);
-                Platform::Print("TEST: match offered, map {} server {}:{}\n", map, test.hubIp, port);
+                Platform::Print("TEST: match offered, map {} server {}\n", reserve.map(), reserve.server_address());
+            }
+            else if (command == "ONGOING")
+            {
+                // reported in the matchmaking hello, which gives the menu its reconnect button
+                std::string details;
+                std::getline(words, details);
+                if (details != s_ongoingMatch)
+                {
+                    s_ongoingMatch = details;
+                    OnMatchmakingHello();
+                }
+            }
+            else if (command == "ENDED")
+            {
+                if (!s_ongoingMatch.empty())
+                {
+                    s_ongoingMatch.clear();
+                    OnMatchmakingHello();
+                }
             }
             else if (command == "CANCEL")
             {
@@ -412,6 +444,13 @@ void ClientGC::HandleMessage(uint32_t type, const void *data, uint32_t size)
             CMsgGCCStrike15_v2_MatchmakingGC2ClientUpdate update;
             update.set_matchmaking(0);
             SendMessageToGame(false, k_EMsgGCCStrike15_v2_MatchmakingGC2ClientUpdate, update);
+
+            CMsgGCCStrike15_v2_MatchmakingStop stop;
+            if (messageRead.ReadProtobuf(stop) && stop.abandon() && !s_ongoingMatch.empty())
+            {
+                s_ongoingMatch.clear();
+                OnMatchmakingHello();
+            }
             Hub::Send("CANCEL");
             return;
         }
@@ -781,6 +820,10 @@ void ClientGC::BuildMatchmakingHello(CMsgGCCStrike15_v2_MatchmakingGC2ClientHell
         FillTeam(*message.mutable_my_current_team(), test.mine, AccountId());
         FillTeam(*message.add_my_current_event_teams(), test.mine, AccountId());
         FillTeam(*message.add_my_current_event_teams(), test.enemy, 1);
+        if (!s_ongoingMatch.empty())
+        {
+            FillReserve(*message.mutable_ongoingmatch(), test.hubIp, s_ongoingMatch, AccountId());
+        }
     }
 }
 

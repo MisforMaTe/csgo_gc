@@ -32,14 +32,17 @@ static void CheckMatchRequest()
     static std::string pendingAccounts; // "[id][id]" in hex
     static std::string pendingSeats; // same format, CT players first then T
     static time_t reserveTime;
+    static uint64_t pendingReservation;
     static uint64_t lastReservation; // kept for the later maps of a series
     static std::string reseatCommand;
     static time_t reseatTime;
 
     // first line "map account account ...", second line the accounts in seat order,
-    // third line "next" for a later map of a series
+    // third line "next" for a later map of a series, or "everyone" for a first map
+    // where votes should need every player
     std::string map, requestAccounts, requestSeats;
     bool nextMap = false;
+    bool everyoneVotes = false;
     {
         std::ifstream request{ "csgo_gc/match_request.txt" };
         std::string line;
@@ -60,6 +63,7 @@ static void CheckMatchRequest()
         line.clear();
         std::getline(request, line);
         nextMap = line.starts_with("next");
+        everyoneVotes = line.starts_with("everyone");
     }
 
     if (!requestAccounts.empty())
@@ -94,13 +98,16 @@ static void CheckMatchRequest()
 
         if (nextMap && lastReservation)
         {
-            // the players stay connected, so keep their reservation and only reorder
-            // the seats. set again after the load in case the map change resets it
+            // the players stay connected, so keep their reservation. do it like the first
+            // map: only the real accounts while loading, the seats afterwards. empty
+            // seats present at load seem to count as voters who never vote
+            std::string present = std::format("sv_mmqueue_reservation \"Q{:x},{:x},1:{}\"\n",
+                lastReservation, lastReservation, requestAccounts);
             reseatCommand = std::format("sv_mmqueue_reservation \"Q{:x},{:x},1:{}\"\n",
                 lastReservation, lastReservation, requestSeats);
             reseatTime = time(nullptr) + 5;
             std::string backup = std::format("mp_backup_round_file backup_{:x}_{}\n", lastReservation, map);
-            reinterpret_cast<CommandFn>(functions[37])(server, reseatCommand.c_str());
+            reinterpret_cast<CommandFn>(functions[37])(server, present.c_str());
             reinterpret_cast<CommandFn>(functions[37])(server, backup.c_str());
             reinterpret_cast<CommandFn>(functions[37])(server, command.c_str());
             pendingAccounts.clear();
@@ -108,6 +115,14 @@ static void CheckMatchRequest()
             return;
         }
 
+        pendingReservation = static_cast<uint64_t>(time(nullptr));
+        if (everyoneVotes)
+        {
+            // there while the map loads, like on the later maps of a series
+            std::string present = std::format("sv_mmqueue_reservation \"Q{:x},{:x},1:{}\"\n",
+                pendingReservation, pendingReservation, requestAccounts);
+            reinterpret_cast<CommandFn>(functions[37])(server, present.c_str());
+        }
         reinterpret_cast<CommandFn>(functions[37])(server, command.c_str());
 
         pendingAccounts = requestAccounts;
@@ -133,7 +148,7 @@ static void CheckMatchRequest()
     ReserveFn reserve = reinterpret_cast<ReserveFn>(functions[148]);
 
     // "Q<reservation>,<match>,1:[account][account]" all hex except the 1
-    uint64_t reservationId = static_cast<uint64_t>(time(nullptr));
+    uint64_t reservationId = pendingReservation;
     std::string text = std::format("Q{:x},{:x},1:{}", reservationId, reservationId, accounts);
     bool result = reserve(server, text.c_str());
     Platform::Print("TEST: ReserveServerForQueuedGame(\"{}\") returned {}\n", text, result ? 1 : 0);
