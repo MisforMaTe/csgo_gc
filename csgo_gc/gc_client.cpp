@@ -261,7 +261,7 @@ ClientGC::ClientGC(uint64_t steamId)
     StartThread();
 
     Platform::Print("ClientGC spawned for user {}\n", steamId);
-    Platform::Print("TEST: build 10 (reconnect)\n");
+    Platform::Print("TEST: build 11 (reconnect log)\n");
 
 }
 
@@ -348,7 +348,8 @@ void ClientGC::HandleEvent(GCEvent type, uint64_t id, std::vector<uint8_t> &&buf
                 FillReserve(reserve, test.hubIp, details, AccountId());
 
                 SendMessageToGame(false, k_EMsgGCCStrike15_v2_MatchmakingGC2ClientReserve, reserve);
-                Platform::Print("TEST: match offered, map {} server {}\n", reserve.map(), reserve.server_address());
+                Platform::Print("TEST: match offered, reservation {} map {} server {}\n",
+                    reserve.reservationid(), reserve.map(), reserve.server_address());
             }
             else if (command == "ONGOING")
             {
@@ -358,6 +359,7 @@ void ClientGC::HandleEvent(GCEvent type, uint64_t id, std::vector<uint8_t> &&buf
                 if (details != s_ongoingMatch)
                 {
                     s_ongoingMatch = details;
+                    Platform::Print("TEST: ongoing match (reservation port map gametype):{}\n", details);
                     OnMatchmakingHello();
                 }
             }
@@ -398,6 +400,17 @@ void ClientGC::HandleMessage(uint32_t type, const void *data, uint32_t size)
     {
         const TestTournament test = LoadTestTournament();
         const std::string hello = std::format("HELLO {} {}", AccountId(), test.mine.id);
+
+        // log raw bytes of every message, including the ones handled below
+        if (test.enabled)
+        {
+            std::string hex;
+            for (uint32_t i = 0; i < size && i < 256; i++)
+            {
+                hex += std::format("{:02x}", static_cast<const uint8_t *>(data)[i]);
+            }
+            Platform::Print("TEST: received {} size={} {}\n", MessageName(messageRead.TypeUnmasked()), size, hex);
+        }
 
         if (test.enabled && messageRead.TypeUnmasked() == k_EMsgGCCStrike15_v2_MatchmakingStart)
         {
@@ -453,17 +466,6 @@ void ClientGC::HandleMessage(uint32_t type, const void *data, uint32_t size)
             }
             Hub::Send("CANCEL");
             return;
-        }
-
-        // log raw bytes of everything else so veto clicks can be decoded
-        if (test.enabled)
-        {
-            std::string hex;
-            for (uint32_t i = 0; i < size && i < 256; i++)
-            {
-                hex += std::format("{:02x}", static_cast<const uint8_t *>(data)[i]);
-            }
-            Platform::Print("TEST: received {} size={} {}\n", MessageName(messageRead.TypeUnmasked()), size, hex);
         }
 
         switch (messageRead.TypeUnmasked())
