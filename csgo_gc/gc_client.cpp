@@ -44,6 +44,12 @@ struct TestTeam
     std::string tag, flag, name;
 };
 
+struct TestEvent
+{
+    int id;
+    std::string tag, name;
+};
+
 struct TestTournament
 {
     bool enabled{};
@@ -59,6 +65,7 @@ struct TestTournament
     std::string hubIp; // the PC running hub.py and srcds, use its LAN address
     std::vector<TestTeam> others; // more teams for the opponent list, "team" lines
     std::string raw; // the file's text, to notice edits
+    std::vector<TestEvent> events; // events to switch between, "event" lines
 };
 
 // "reservation port map gametype" of a match this player can get back into, or empty
@@ -66,6 +73,8 @@ static std::string s_ongoingMatch;
 
 // picking this stage makes the picked opponent your own team instead
 static constexpr int PlayAsStageId = 100;
+
+// stages above that one switch event, the stage id is this plus the event id
 
 // when to end a search that was only a menu choice, 0 if none
 static time_t s_stopSearchAt;
@@ -233,6 +242,16 @@ static TestTournament LoadTestTournament()
         else if (key == "enemy_team_flag") t.enemy.flag = value;
         else if (key == "enemy_team_name") t.enemy.name = value;
         else if (key == "hub_ip") t.hubIp = value;
+        else if (key == "event")
+        {
+            // event <id> <tag> <name>
+            std::istringstream words{ value };
+            TestEvent event{};
+            if (words >> event.id >> event.tag && std::getline(words >> std::ws, event.name))
+            {
+                t.events.push_back(event);
+            }
+        }
         else if (key == "team")
         {
             // team <id> <tag> <flag> <name>
@@ -241,6 +260,31 @@ static TestTournament LoadTestTournament()
             if (words >> team.id >> team.tag >> team.flag && std::getline(words >> std::ws, team.name))
             {
                 t.others.push_back(team);
+            }
+        }
+    }
+
+    // the event_* one stays in the list, to switch back to it
+    if (std::none_of(t.events.begin(), t.events.end(),
+            [&t](const TestEvent &event) { return event.id == t.eventId; }))
+    {
+        t.events.push_back({ t.eventId, t.eventTag, t.eventName });
+    }
+
+    // my_event.txt holds the event picked in the menu, it wins over event_*
+    std::ifstream pickedEvent{ "csgo_gc/my_event.txt" };
+    int eventId = 0;
+    if (pickedEvent >> eventId)
+    {
+        for (const TestEvent &event : t.events)
+        {
+            if (event.id == eventId)
+            {
+                t.eventId = event.id;
+                t.eventTag = event.tag;
+                t.eventName = event.name;
+                t.raw += std::format("my_event {}\n", eventId);
+                break;
             }
         }
     }
@@ -301,7 +345,7 @@ ClientGC::ClientGC(uint64_t steamId)
     StartThread();
 
     Platform::Print("ClientGC spawned for user {}\n", steamId);
-    Platform::Print("TEST: build 14 (pick own team)\n");
+    Platform::Print("TEST: build 15 (pick event)\n");
 
 }
 
@@ -366,7 +410,7 @@ void ClientGC::HandleEvent(GCEvent type, uint64_t id, std::vector<uint8_t> &&buf
             {
                 OnMatchmakingHello();
                 Hub::Send(hello);
-                Platform::Print("TEST: teams changed, menu updated\n");
+                Platform::Print("TEST: settings changed, menu updated\n");
             }
             shown = test.raw;
         }
@@ -490,9 +534,13 @@ void ClientGC::HandleMessage(uint32_t type, const void *data, uint32_t size)
             update.set_matchmaking(1);
             SendMessageToGame(false, k_EMsgGCCStrike15_v2_MatchmakingGC2ClientUpdate, update);
 
-            // not a real search: a team switch, or your own team as opponent
-            if (setup.event_stage_id() == PlayAsStageId || enemy == test.mine.id)
+            // not a real search: a team or event switch, or your own team as opponent
+            if (setup.event_stage_id() >= PlayAsStageId || enemy == test.mine.id)
             {
+                if (setup.event_stage_id() > PlayAsStageId)
+                {
+                    std::ofstream{ "csgo_gc/my_event.txt" } << setup.event_stage_id() - PlayAsStageId;
+                }
                 if (setup.event_stage_id() == PlayAsStageId)
                 {
                     std::ofstream{ "csgo_gc/my_team.txt" } << enemy;
@@ -902,6 +950,16 @@ void ClientGC::BuildMatchmakingHello(CMsgGCCStrike15_v2_MatchmakingGC2ClientHell
         FillEvent(*playAs, test);
         playAs->set_event_stage_id(PlayAsStageId);
         playAs->set_event_stage_name("Play as picked team");
+        for (const TestEvent &other : test.events)
+        {
+            if (other.id != test.eventId)
+            {
+                TournamentEvent *entry = message.add_my_current_event_stages();
+                FillEvent(*entry, test);
+                entry->set_event_stage_id(PlayAsStageId + other.id);
+                entry->set_event_stage_name("Event: " + other.name);
+            }
+        }
         FillTeam(*message.mutable_my_current_team(), test.mine, AccountId());
         FillTeam(*message.add_my_current_event_teams(), test.mine, AccountId());
         FillTeam(*message.add_my_current_event_teams(), test.enemy, 1);
