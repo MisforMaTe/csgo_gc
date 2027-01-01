@@ -36,13 +36,16 @@ static void CheckMatchRequest()
     static uint64_t lastReservation; // kept for the later maps of a series
     static std::string reseatCommand;
     static time_t reseatTime;
+    static bool restoring; // reserving the running match again, without a map load
 
     // first line "map account account ...", second line the accounts in seat order,
-    // third line "next" for a later map of a series, or "everyone" for a first map
-    // where votes should need every player
+    // third line "next" for a later map of a series, "everyone" for a first map
+    // where votes should need every player, or "restore" for a match the empty
+    // server has forgotten
     std::string map, requestAccounts, requestSeats;
     bool nextMap = false;
     bool everyoneVotes = false;
+    bool restore = false;
     {
         std::ifstream request{ "csgo_gc/match_request.txt" };
         std::string line;
@@ -64,6 +67,7 @@ static void CheckMatchRequest()
         std::getline(request, line);
         nextMap = line.starts_with("next");
         everyoneVotes = line.starts_with("everyone");
+        restore = line.starts_with("restore");
     }
 
     if (!requestAccounts.empty())
@@ -87,6 +91,21 @@ static void CheckMatchRequest()
     }
 
     void **functions = *static_cast<void ***>(server);
+
+    if (!requestAccounts.empty() && restore)
+    {
+        // same reservation id, so the reconnect button still matches. no id means
+        // the server was restarted and there is nothing to bring back
+        if (lastReservation)
+        {
+            restoring = true;
+            pendingReservation = lastReservation;
+            pendingAccounts = requestAccounts;
+            pendingSeats = requestSeats;
+            reserveTime = time(nullptr);
+        }
+        return;
+    }
 
     if (!requestAccounts.empty())
     {
@@ -115,6 +134,7 @@ static void CheckMatchRequest()
             return;
         }
 
+        restoring = false;
         pendingReservation = static_cast<uint64_t>(time(nullptr));
         if (everyoneVotes)
         {
@@ -164,7 +184,8 @@ static void CheckMatchRequest()
         Platform::Print("TEST: seats {}\n", pendingSeats);
     }
 
-    if (result)
+    // the backup file names and the hub's answer are already set for this match
+    if (result && !restoring)
     {
         lastReservation = reservationId;
 
