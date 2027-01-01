@@ -18,7 +18,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <filesystem>
 #include <fstream>
+#include <map>
 #include <sstream>
 #include <vector>
 
@@ -65,16 +67,15 @@ struct TestTournament
     std::string hubIp; // the PC running hub.py and srcds, use its LAN address
     std::vector<TestTeam> others; // more teams for the opponent list, "team" lines
     std::string raw; // the file's text, to notice edits
-    std::vector<TestEvent> events; // events to switch between, "event" lines
+    std::vector<TestEvent> events; // events to switch between
 };
 
 // "reservation port map gametype" of a match this player can get back into, or empty
 static std::string s_ongoingMatch;
 
 // picking this stage makes the picked opponent your own team instead
+// stages above it switch event, their id is this plus the event id
 static constexpr int PlayAsStageId = 100;
-
-// stages above that one switch event, the stage id is this plus the event id
 
 // when to end a search that was only a menu choice, 0 if none
 static time_t s_stopSearchAt;
@@ -208,11 +209,13 @@ static std::vector<std::string> Poll() { return {}; }
 }
 
 // each line is "key value", the value may contain spaces
-static TestTournament LoadTestTournament()
+static bool ReadTournamentFile(const std::filesystem::path &path, TestTournament &t)
 {
-    TestTournament t;
-    std::ifstream file{ "csgo_gc/tournament.txt" };
-    t.enabled = file.is_open();
+    std::ifstream file{ path };
+    if (!file.is_open())
+    {
+        return false;
+    }
 
     std::string line;
     while (std::getline(file, line))
@@ -242,16 +245,6 @@ static TestTournament LoadTestTournament()
         else if (key == "enemy_team_flag") t.enemy.flag = value;
         else if (key == "enemy_team_name") t.enemy.name = value;
         else if (key == "hub_ip") t.hubIp = value;
-        else if (key == "event")
-        {
-            // event <id> <tag> <name>
-            std::istringstream words{ value };
-            TestEvent event{};
-            if (words >> event.id >> event.tag && std::getline(words >> std::ws, event.name))
-            {
-                t.events.push_back(event);
-            }
-        }
         else if (key == "team")
         {
             // team <id> <tag> <flag> <name>
@@ -264,12 +257,36 @@ static TestTournament LoadTestTournament()
         }
     }
 
-    // the event_* one stays in the list, to switch back to it
-    if (std::none_of(t.events.begin(), t.events.end(),
-            [&t](const TestEvent &event) { return event.id == t.eventId; }))
+    return true;
+}
+
+// tournament.txt, plus one file per event in csgo_gc/events with its teams
+static TestTournament LoadTestTournament()
+{
+    TestTournament t;
+    t.enabled = ReadTournamentFile("csgo_gc/tournament.txt", t);
+
+    std::map<int, std::filesystem::path> files; // by event id
+    std::error_code error; // no events folder is fine
+    for (const auto &entry : std::filesystem::directory_iterator{ "csgo_gc/events", error })
+    {
+        TestTournament event;
+        event.eventId = 0;
+        if (entry.path().extension() == ".txt" && ReadTournamentFile(entry.path(), event) && event.eventId > 0)
+        {
+            files[event.eventId] = entry.path();
+            t.events.push_back({ event.eventId, event.eventTag, event.eventName });
+            t.raw += event.raw;
+        }
+    }
+
+    // the event_* one from tournament.txt, if it has no file of its own
+    if (!files.contains(t.eventId))
     {
         t.events.push_back({ t.eventId, t.eventTag, t.eventName });
     }
+    std::sort(t.events.begin(), t.events.end(),
+        [](const TestEvent &a, const TestEvent &b) { return a.id < b.id; });
 
     // my_event.txt holds the event picked in the menu, it wins over event_*
     std::ifstream pickedEvent{ "csgo_gc/my_event.txt" };
@@ -289,27 +306,43 @@ static TestTournament LoadTestTournament()
         }
     }
 
-    // my_team.txt holds the team picked in the menu, it wins over my_team_*
-    std::ifstream pick{ "csgo_gc/my_team.txt" };
-    int id = 0;
-    if (pick >> id && id != t.mine.id)
+    // the teams on offer: the event file's, else the ones in tournament.txt
+    std::vector<TestTeam> roster{ t.mine, t.enemy };
+    roster.insert(roster.end(), t.others.begin(), t.others.end());
+    if (const auto found = files.find(t.eventId); found != files.end())
     {
-        std::vector<TestTeam> teams = t.others;
-        teams.push_back(t.enemy);
-        for (const TestTeam &team : teams)
+        t.others.clear();
+        ReadTournamentFile(found->second, t);
+        if (!t.others.empty())
         {
-            if (team.id == id)
-            {
-                const TestTeam old = t.mine;
-                t.mine = team;
-                if (t.enemy.id == id) t.enemy = old;
-                t.others.push_back(old); // stays in the list, to switch back
-                t.raw += std::format("my_team {}\n", id);
-                break;
-            }
+            roster = t.others;
         }
     }
 
+    auto find = [&roster](int id)
+    {
+        return std::find_if(roster.begin(), roster.end(), [id](const TestTeam &team) { return team.id == id; });
+    };
+
+    // own team: picked in the menu, else my_team_*, else the first that played
+    std::ifstream pickedTeam{ "csgo_gc/my_team.txt" };
+    int teamId = 0;
+    pickedTeam >> teamId;
+    auto mine = find(teamId);
+    if (mine == roster.end()) mine = find(t.mine.id);
+    if (mine == roster.end()) mine = roster.begin();
+    t.mine = *mine;
+
+    auto enemy = t.enemy.id == t.mine.id ? roster.end() : find(t.enemy.id);
+    if (enemy == roster.end())
+    {
+        enemy = std::find_if(roster.begin(), roster.end(),
+            [&t](const TestTeam &team) { return team.id != t.mine.id; });
+    }
+    if (enemy != roster.end()) t.enemy = *enemy;
+
+    t.others = roster;
+    t.raw += std::format("my_team {}\n", t.mine.id);
     return t;
 }
 
@@ -345,7 +378,7 @@ ClientGC::ClientGC(uint64_t steamId)
     StartThread();
 
     Platform::Print("ClientGC spawned for user {}\n", steamId);
-    Platform::Print("TEST: build 15 (pick event)\n");
+    Platform::Print("TEST: build 16 (event files)\n");
 
 }
 
