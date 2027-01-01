@@ -57,6 +57,8 @@ struct TestTournament
     TestTeam mine{ 31, "vp", "PL", "Virtus.Pro" };
     TestTeam enemy{ 6, "fntc", "SE", "Fnatic" };
     std::string hubIp; // the PC running hub.py and srcds, use its LAN address
+    std::vector<TestTeam> others; // more teams for the opponent list, "team" lines
+    std::string raw; // the file's text, to notice edits
 };
 
 // "reservation port map gametype" of a match this player can get back into, or empty
@@ -201,6 +203,7 @@ static TestTournament LoadTestTournament()
     while (std::getline(file, line))
     {
         if (!line.empty() && line.back() == '\r') line.pop_back();
+        t.raw += line + '\n';
         size_t space = line.find(' ');
         if (space == std::string::npos) continue;
 
@@ -224,6 +227,16 @@ static TestTournament LoadTestTournament()
         else if (key == "enemy_team_flag") t.enemy.flag = value;
         else if (key == "enemy_team_name") t.enemy.name = value;
         else if (key == "hub_ip") t.hubIp = value;
+        else if (key == "team")
+        {
+            // team <id> <tag> <flag> <name>
+            std::istringstream words{ value };
+            TestTeam team{};
+            if (words >> team.id >> team.tag >> team.flag && std::getline(words >> std::ws, team.name))
+            {
+                t.others.push_back(team);
+            }
+        }
     }
 
     return t;
@@ -261,7 +274,7 @@ ClientGC::ClientGC(uint64_t steamId)
     StartThread();
 
     Platform::Print("ClientGC spawned for user {}\n", steamId);
-    Platform::Print("TEST: build 12 (reconnect resend)\n");
+    Platform::Print("TEST: build 13 (team list)\n");
 
 }
 
@@ -307,7 +320,21 @@ void ClientGC::HandleEvent(GCEvent type, uint64_t id, std::vector<uint8_t> &&buf
             break;
         }
 
-        Hub::Connect(test.hubIp, std::format("HELLO {} {}", AccountId(), test.mine.id));
+        const std::string hello = std::format("HELLO {} {}", AccountId(), test.mine.id);
+        Hub::Connect(test.hubIp, hello);
+
+        // tournament.txt was edited: update the menu, and tell the hub our team
+        static std::string shown;
+        if (test.raw != shown)
+        {
+            if (!shown.empty())
+            {
+                OnMatchmakingHello();
+                Hub::Send(hello);
+                Platform::Print("TEST: tournament.txt changed, menu updated\n");
+            }
+            shown = test.raw;
+        }
 
         for (const std::string &line : Hub::Poll())
         {
@@ -827,6 +854,17 @@ void ClientGC::BuildMatchmakingHello(CMsgGCCStrike15_v2_MatchmakingGC2ClientHell
         FillTeam(*message.mutable_my_current_team(), test.mine, AccountId());
         FillTeam(*message.add_my_current_event_teams(), test.mine, AccountId());
         FillTeam(*message.add_my_current_event_teams(), test.enemy, 1);
+
+        std::vector<int> added{ test.mine.id, test.enemy.id };
+        uint32_t standIn = 2; // made up account, one per team
+        for (const TestTeam &team : test.others)
+        {
+            if (std::find(added.begin(), added.end(), team.id) == added.end())
+            {
+                FillTeam(*message.add_my_current_event_teams(), team, standIn++);
+                added.push_back(team.id);
+            }
+        }
         if (!s_ongoingMatch.empty())
         {
             FillReserve(*message.mutable_ongoingmatch(), test.hubIp, s_ongoingMatch, AccountId());
