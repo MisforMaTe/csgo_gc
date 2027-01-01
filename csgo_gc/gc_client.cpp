@@ -261,7 +261,7 @@ ClientGC::ClientGC(uint64_t steamId)
     StartThread();
 
     Platform::Print("ClientGC spawned for user {}\n", steamId);
-    Platform::Print("TEST: build 11 (reconnect log)\n");
+    Platform::Print("TEST: build 12 (reconnect resend)\n");
 
 }
 
@@ -459,10 +459,15 @@ void ClientGC::HandleMessage(uint32_t type, const void *data, uint32_t size)
             SendMessageToGame(false, k_EMsgGCCStrike15_v2_MatchmakingGC2ClientUpdate, update);
 
             CMsgGCCStrike15_v2_MatchmakingStop stop;
-            if (messageRead.ReadProtobuf(stop) && stop.abandon() && !s_ongoingMatch.empty())
+            if (messageRead.ReadProtobuf(stop) && !s_ongoingMatch.empty())
             {
-                s_ongoingMatch.clear();
+                if (stop.abandon())
+                {
+                    s_ongoingMatch.clear();
+                }
+                // a failed reconnect also ends up here, so give the game the match again
                 OnMatchmakingHello();
+                Platform::Print("TEST: hello resent, ongoing match:{}\n", s_ongoingMatch);
             }
             Hub::Send("CANCEL");
             return;
