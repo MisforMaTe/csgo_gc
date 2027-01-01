@@ -64,6 +64,12 @@ struct TestTournament
 // "reservation port map gametype" of a match this player can get back into, or empty
 static std::string s_ongoingMatch;
 
+// picking this stage makes the picked opponent your own team instead
+static constexpr int PlayAsStageId = 100;
+
+// when to end a search that was only a menu choice, 0 if none
+static time_t s_stopSearchAt;
+
 static void FillReserve(CMsgGCCStrike15_v2_MatchmakingGC2ClientReserve &reserve,
     const std::string &hubIp, const std::string &details, uint32_t accountId)
 {
@@ -239,6 +245,27 @@ static TestTournament LoadTestTournament()
         }
     }
 
+    // my_team.txt holds the team picked in the menu, it wins over my_team_*
+    std::ifstream pick{ "csgo_gc/my_team.txt" };
+    int id = 0;
+    if (pick >> id && id != t.mine.id)
+    {
+        std::vector<TestTeam> teams = t.others;
+        teams.push_back(t.enemy);
+        for (const TestTeam &team : teams)
+        {
+            if (team.id == id)
+            {
+                const TestTeam old = t.mine;
+                t.mine = team;
+                if (t.enemy.id == id) t.enemy = old;
+                t.others.push_back(old); // stays in the list, to switch back
+                t.raw += std::format("my_team {}\n", id);
+                break;
+            }
+        }
+    }
+
     return t;
 }
 
@@ -274,7 +301,7 @@ ClientGC::ClientGC(uint64_t steamId)
     StartThread();
 
     Platform::Print("ClientGC spawned for user {}\n", steamId);
-    Platform::Print("TEST: build 13 (team list)\n");
+    Platform::Print("TEST: build 14 (pick own team)\n");
 
 }
 
@@ -310,6 +337,14 @@ void ClientGC::HandleEvent(GCEvent type, uint64_t id, std::vector<uint8_t> &&buf
 
         static TestTournament test;
         static time_t nextLoad;
+        if (s_stopSearchAt && time(nullptr) >= s_stopSearchAt)
+        {
+            CMsgGCCStrike15_v2_MatchmakingGC2ClientUpdate update;
+            update.set_matchmaking(0);
+            SendMessageToGame(false, k_EMsgGCCStrike15_v2_MatchmakingGC2ClientUpdate, update);
+            s_stopSearchAt = 0;
+            nextLoad = 0; // show the new team now
+        }
         if (time(nullptr) >= nextLoad)
         {
             test = LoadTestTournament();
@@ -331,7 +366,7 @@ void ClientGC::HandleEvent(GCEvent type, uint64_t id, std::vector<uint8_t> &&buf
             {
                 OnMatchmakingHello();
                 Hub::Send(hello);
-                Platform::Print("TEST: tournament.txt changed, menu updated\n");
+                Platform::Print("TEST: teams changed, menu updated\n");
             }
             shown = test.raw;
         }
@@ -454,6 +489,18 @@ void ClientGC::HandleMessage(uint32_t type, const void *data, uint32_t size)
             CMsgGCCStrike15_v2_MatchmakingGC2ClientUpdate update;
             update.set_matchmaking(1);
             SendMessageToGame(false, k_EMsgGCCStrike15_v2_MatchmakingGC2ClientUpdate, update);
+
+            // not a real search: a team switch, or your own team as opponent
+            if (setup.event_stage_id() == PlayAsStageId || enemy == test.mine.id)
+            {
+                if (setup.event_stage_id() == PlayAsStageId)
+                {
+                    std::ofstream{ "csgo_gc/my_team.txt" } << enemy;
+                }
+                // give the lobby time to start searching before stopping it
+                s_stopSearchAt = time(nullptr) + 2;
+                return;
+            }
 
             Hub::Connect(test.hubIp, hello);
             Hub::Send(std::format("QUEUE {} {} {} {}", test.mine.id, enemy, start.game_type(), setup.event_stage_id()));
@@ -851,6 +898,10 @@ void ClientGC::BuildMatchmakingHello(CMsgGCCStrike15_v2_MatchmakingGC2ClientHell
         FillEvent(*stage2, test);
         stage2->set_event_stage_id(test.stage2Id);
         stage2->set_event_stage_name(test.stage2Name);
+        TournamentEvent *playAs = message.add_my_current_event_stages();
+        FillEvent(*playAs, test);
+        playAs->set_event_stage_id(PlayAsStageId);
+        playAs->set_event_stage_name("Play as picked team");
         FillTeam(*message.mutable_my_current_team(), test.mine, AccountId());
         FillTeam(*message.add_my_current_event_teams(), test.mine, AccountId());
         FillTeam(*message.add_my_current_event_teams(), test.enemy, 1);
