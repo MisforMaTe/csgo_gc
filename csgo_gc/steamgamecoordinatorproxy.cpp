@@ -13,7 +13,9 @@ struct SteamNetworkingIdentity;
 #include "networking_server.h"
 
 #include <cstdio>
+#include <cstring>
 #include <ctime>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 
@@ -24,6 +26,108 @@ struct SteamNetworkingIdentity;
 #endif
 #include <windows.h>
 #undef SendMessage
+
+// the Major scoreboard. server.dll copies an event name and stage from the GC's
+// reservation message into the game rules when a map loads, and the scoreboard shows
+// them to everyone. the public server.dll never fills that message, so point it at
+// our own strings for the map load and take them away again afterwards
+static void SetScoreboardEvent(const std::string &name, const std::string &stage)
+{
+    static char nameText[260], stageText[260];
+    static uint32_t nameString[6], stageString[6]; // std::string: pointer, size at 4, capacity at 5
+    static uint32_t event[14]; // TournamentEvent: name at 5, stage name at 8, has bits at 12
+
+    auto server = reinterpret_cast<uint8_t *>(GetModuleHandleA("server.dll"));
+    if (!server)
+    {
+        return;
+    }
+
+    // the static reservation message and its vtable in this build's server.dll
+    uint32_t *reservation = reinterpret_cast<uint32_t *>(server + 0x998f20);
+    if (reservation[0] != static_cast<uint32_t>(reinterpret_cast<uintptr_t>(server + 0x6edf68)))
+    {
+        Platform::Print("TEST: unknown server.dll, no event on the scoreboard\n");
+        return;
+    }
+
+    uint32_t &tournamentEvent = reservation[0x70 / 4];
+    uint32_t &hasBits = reservation[0xa4 / 4];
+
+    if (name.empty())
+    {
+        tournamentEvent = 0; // it must not try to free our memory on exit
+        hasBits &= ~0x400u;
+        return;
+    }
+
+    auto address = [](const void *pointer) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(pointer)); };
+    auto fill = [&](uint32_t *string, char *text, const std::string &value)
+    {
+        std::strncpy(text, value.c_str(), 259);
+        string[0] = address(text);
+        string[4] = static_cast<uint32_t>(std::strlen(text));
+        string[5] = 259;
+    };
+
+    fill(nameString, nameText, name);
+    fill(stageString, stageText, stage);
+    event[5] = address(nameString);
+    event[8] = address(stageString);
+    event[12] = (1 << 2) | (1 << 7); // has event_name, has event_stage_name
+    tournamentEvent = address(event);
+    hasBits |= 0x400; // has tournament_event
+    Platform::Print("TEST: scoreboard event \"{}\", \"{}\"\n", name, stage);
+}
+
+// the scoreboard's "Viewers:" line comes from the hltv_status game event. the hub
+// makes up the number and keeps viewers.txt fresh while a Major match is running
+static void SendViewers()
+{
+    static time_t nextTime;
+    if (time(nullptr) < nextTime)
+    {
+        return;
+    }
+    nextTime = time(nullptr) + 5; // often, so a reconnected player gets it soon
+
+    std::error_code error;
+    const auto written = std::filesystem::last_write_time("csgo_gc/viewers.txt", error);
+    if (error || std::filesystem::file_time_type::clock::now() - written > std::chrono::seconds{ 60 })
+    {
+        return; // no match, or the hub is gone
+    }
+
+    int viewers = 0;
+    if (!(std::ifstream{ "csgo_gc/viewers.txt" } >> viewers))
+    {
+        return;
+    }
+
+    using CreateInterfaceFn = void *(*)(const char *, int *);
+    HMODULE engine = GetModuleHandleA("engine.dll");
+    auto createInterface = engine ? reinterpret_cast<CreateInterfaceFn>(GetProcAddress(engine, "CreateInterface")) : nullptr;
+    void *manager = createInterface ? createInterface("GAMEEVENTSMANAGER002", nullptr) : nullptr;
+    if (!manager)
+    {
+        return;
+    }
+
+    // IGameEventManager2: CreateEvent is entry 7, FireEvent 8. IGameEvent: SetInt 13
+    void **functions = *static_cast<void ***>(manager);
+    using CreateFn = void *(__thiscall *)(void *, const char *, bool, int *);
+    void *event = reinterpret_cast<CreateFn>(functions[7])(manager, "hltv_status", true, nullptr);
+    if (!event)
+    {
+        return;
+    }
+
+    using SetIntFn = void(__thiscall *)(void *, const char *, int);
+    reinterpret_cast<SetIntFn>((*static_cast<void ***>(event))[13])(event, "clients", viewers);
+
+    using FireFn = bool(__thiscall *)(void *, void *, bool);
+    reinterpret_cast<FireFn>(functions[8])(manager, event, false);
+}
 
 // when the game asks for a match, load the vetoed map, then reserve this server
 // for that player. runs on the server's main thread, engine functions aren't safe elsewhere
@@ -37,15 +141,23 @@ static void CheckMatchRequest()
     static std::string reseatCommand;
     static time_t reseatTime;
     static bool restoring; // reserving the running match again, without a map load
+    static time_t clearEventTime; // when the map has surely read the event
+
+    if (clearEventTime && time(nullptr) >= clearEventTime)
+    {
+        SetScoreboardEvent({}, {});
+        clearEventTime = 0;
+    }
 
     // first line "map account account ...", second line the accounts in seat order,
     // third line "next" for a later map of a series, "everyone" for a first map
     // where votes should need every player, or "restore" for a match the empty
-    // server has forgotten
+    // server has forgotten. "event" and "stage" lines are for a Major's scoreboard
     std::string map, requestAccounts, requestSeats;
     bool nextMap = false;
     bool everyoneVotes = false;
     bool restore = false;
+    std::string eventName, eventStage;
     {
         std::ifstream request{ "csgo_gc/match_request.txt" };
         std::string line;
@@ -63,11 +175,15 @@ static void CheckMatchRequest()
         {
             requestSeats += std::format("[{:x}]", accountId);
         }
-        line.clear();
-        std::getline(request, line);
-        nextMap = line.starts_with("next");
-        everyoneVotes = line.starts_with("everyone");
-        restore = line.starts_with("restore");
+        while (std::getline(request, line))
+        {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.starts_with("next")) nextMap = true;
+            else if (line.starts_with("everyone")) everyoneVotes = true;
+            else if (line.starts_with("restore")) restore = true;
+            else if (line.starts_with("event ")) eventName = line.substr(6);
+            else if (line.starts_with("stage ")) eventStage = line.substr(6);
+        }
     }
 
     if (!requestAccounts.empty())
@@ -114,6 +230,10 @@ static void CheckMatchRequest()
         using CommandFn = void(__thiscall *)(void *, const char *);
         std::string command = std::format("changelevel {}\n", map);
         reseatCommand.clear();
+
+        // before the changelevel below. without event lines this clears it
+        SetScoreboardEvent(eventName, eventStage);
+        clearEventTime = time(nullptr) + 30;
 
         if (nextMap && lastReservation)
         {
@@ -204,6 +324,10 @@ static void CheckMatchRequest()
 }
 #else
 static void CheckMatchRequest()
+{
+}
+
+static void SendViewers()
 {
 }
 #endif
@@ -435,6 +559,7 @@ void SteamGameCoordinatorProxyServer::RunFrame()
     }
 
     CheckMatchRequest();
+    SendViewers();
 
     // FIXME: remove this later
     m_gc.PostToGC(GCEvent::Tick, 0, nullptr, 0);
