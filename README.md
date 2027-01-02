@@ -60,3 +60,4 @@ Requires Git, vcpkg, CMake 3.20+, and a compiler with C++20 support. See [the co
 ## Credits
 * **Mikko Kokko** - Author
 * **Theeto** - Code reused from the predecessor project, unusual loot lists
+
